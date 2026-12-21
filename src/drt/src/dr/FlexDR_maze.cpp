@@ -797,6 +797,12 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
   frCoord dx, dy;
   frVia sVia;
   frMIdx zIdx = isUpperVia ? z : z - 1;
+  frLayer* layer = getTech()->getLayer(lNum);
+  // getMinSpacingValue depends only on prl here; neighboring cells mostly
+  // share it, so the last lookup is reused.
+  frCoord last_prl = 0;
+  frCoord last_req_dist = 0;
+  bool has_last = false;
   for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
     for (int j = mIdx1.y(); j <= mIdx2.y(); j++) {
       gridGraph_.getPoint(pt, i, j);
@@ -832,11 +838,13 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
           }
         }
       }
-      bool use_min_spacing
-          = isBlockage && router_cfg_->USEMINSPACING_OBS && !isFatVia;
-      frCoord reqDist = getTech()->getLayer(lNum)->getMinSpacingValue(
-          width1, width2, prl, use_min_spacing);
-      reqDist = std::max(reqDist, minSpacing);
+      if (!has_last || prl != last_prl) {
+        last_req_dist = layer->getMinSpacingValue(
+            width1, width2, prl, use_min_spacing);
+        last_prl = prl;
+        has_last = true;
+      }
+      frCoord reqDist = std::max(last_req_dist, minSpacing);
       if (distSquare < (frSquaredDistance) reqDist * reqDist) {
         switch (type) {
           case subRouteShape:
