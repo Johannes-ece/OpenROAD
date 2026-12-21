@@ -170,6 +170,8 @@ class FlexDR
   std::string dist_dir_;
   std::string router_cfg_path_;
   bool increaseClipsize_;
+  // Seconds the last worker took that covered a gcell, divided by its gcells.
+  std::map<odb::Point, float> gcell_times_;
   float clipSizeInc_;
   int iter_;
 
@@ -195,6 +197,9 @@ class FlexDR
   void reportIterationViolations() const;
   void endWorkersBatch(
       std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch);
+  // Returns the worker indices of a batch in the order to start them.
+  std::vector<int> getWorkersOrder(
+      const std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch) const;
   void processWorkersBatch(
       std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch,
       IterationProgress& iter_prog);

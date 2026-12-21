@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <ios>
 #include <iostream>
@@ -717,16 +718,63 @@ void FlexDR::reportIterationViolations() const
   }
 }
 
+// Calls func with the index of every gcell in the worker's route box.
+static void forEachGCell(const FlexDRWorker& worker,
+                         const frBlock* block,
+                         const std::function<void(const odb::Point&)>& func)
+{
+  const odb::Rect& box = worker.getRouteBox();
+  const odb::Point ll = block->getGCellIdx(box.ll());
+  const odb::Point ur
+      = block->getGCellIdx(odb::Point(box.xMax() - 1, box.yMax() - 1));
+  for (int x = ll.x(); x <= ur.x(); x++) {
+    for (int y = ll.y(); y <= ur.y(); y++) {
+      func(odb::Point(x, y));
+    }
+  }
+}
+
+std::vector<int> FlexDR::getWorkersOrder(
+    const std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch) const
+{
+  std::vector<int> order(workers_batch.size());
+  std::iota(order.begin(), order.end(), 0);
+  if (gcell_times_.empty() || router_cfg_->MAX_THREADS == 1) {
+    return order;
+  }
+  const frBlock* block = getDesign()->getTopBlock();
+  std::vector<float> estimates(workers_batch.size(), 0);
+  for (int i = 0; i < (int) workers_batch.size(); i++) {
+    forEachGCell(*workers_batch[i], block, [&](const odb::Point& gcell) {
+      const auto it = gcell_times_.find(gcell);
+      if (it != gcell_times_.end()) {
+        estimates[i] += it->second;
+      }
+    });
+  }
+  std::ranges::stable_sort(
+      order, [&](int a, int b) { return estimates[a] > estimates[b]; });
+  return order;
+}
+
 void FlexDR::processWorkersBatch(
     std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch,
     IterationProgress& iter_prog)
 {
   const int num_markers = getDesign()->getTopBlock()->getNumMarkers();
+  // The workers of a batch do not depend on each other. Start those expected
+  // to take longest first, so that no thread is left with a long one while the
+  // others wait for the end of the batch.
+  const std::vector<int> order = getWorkersOrder(workers_batch);
+  std::vector<double> times(workers_batch.size(), 0);
   ThreadException exception;
 #pragma omp parallel for schedule(dynamic)
-  for (int i = 0; i < (int) workers_batch.size(); i++) {  // NOLINT
+  for (int i = 0; i < (int) order.size(); i++) {  // NOLINT
     try {
-      workers_batch[i]->main(getDesign());
+      const int worker_idx = order[i];
+      const double start = omp_get_wtime();
+      workers_batch[worker_idx]->main(getDesign());
+      times[worker_idx] = omp_get_wtime() - start;
 #pragma omp critical
       {
         if (router_cfg_->VERBOSE > 0) {
@@ -738,6 +786,16 @@ void FlexDR::processWorkersBatch(
     }
   }
   exception.rethrow();
+
+  const frBlock* block = getDesign()->getTopBlock();
+  for (int i = 0; i < (int) workers_batch.size(); i++) {
+    int num_gcells = 0;
+    forEachGCell(
+        *workers_batch[i], block, [&](const odb::Point&) { num_gcells++; });
+    forEachGCell(*workers_batch[i], block, [&](const odb::Point& gcell) {
+      gcell_times_[gcell] = times[i] / num_gcells;
+    });
+  }
 }
 
 void FlexDR::processWorkersBatchDistributed(
