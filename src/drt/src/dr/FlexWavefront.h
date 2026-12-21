@@ -3,9 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bitset>
 #include <memory>
-#include <queue>
+#include <vector>
 
 #include "db/infra/frBox.h"
 #include "dr/FlexMazeTypes.h"
@@ -42,17 +43,30 @@ class FlexWavefrontGrid
   }
   bool operator<(const FlexWavefrontGrid& b) const
   {
-    if (cost_ != b.cost_) {
-      return cost_ > b.cost_;  // prefer smaller cost
+    return lessPriority(
+        cost_, dist_, zIdx_, pathCost_, b.cost_, b.dist_, b.zIdx_, b.pathCost_);
+  }
+  // Priority order of the wavefront: true if a is expanded after b.
+  static bool lessPriority(const frCost cost_a,
+                           const frCoord dist_a,
+                           const frMIdx z_a,
+                           const frCost path_cost_a,
+                           const frCost cost_b,
+                           const frCoord dist_b,
+                           const frMIdx z_b,
+                           const frCost path_cost_b)
+  {
+    if (cost_a != cost_b) {
+      return cost_a > cost_b;  // prefer smaller cost
     }
-    if (dist_ != b.dist_) {
-      return dist_ > b.dist_;  // prefer routing close to pin gravity center
+    if (dist_a != dist_b) {
+      return dist_a > dist_b;  // prefer routing close to pin gravity center
                                // (centerPt)
     }
-    if (zIdx_ != b.zIdx_) {
-      return zIdx_ < b.zIdx_;  // prefer upper layer
+    if (z_a != z_b) {
+      return z_a < z_b;  // prefer upper layer
     }
-    return pathCost_ < b.pathCost_;  // prefer larger pathcost, DFS-style
+    return path_cost_a < path_cost_b;  // prefer larger pathcost, DFS-style
   }
   // getters
   frMIdx x() const { return xIdx_; }
@@ -60,6 +74,7 @@ class FlexWavefrontGrid
   frMIdx z() const { return zIdx_; }
   frCost getPathCost() const { return pathCost_; }
   frCost getCost() const { return cost_; }
+  frCoord getDist() const { return dist_; }
   const std::bitset<WAVEFRONTBITSIZE>& getBackTraceBuffer() const
   {
     return backTraceBuffer_;
@@ -121,29 +136,72 @@ class FlexWavefrontGrid
   frUInt4 parent_id_{0};
 };
 
-class myPriorityQueue : public std::priority_queue<FlexWavefrontGrid>
-{
- public:
-  void cleanup() { this->c.clear(); }
-  void fit()
-  {
-    this->c.clear();
-    this->c.shrink_to_fit();
-  }
-};
-
+// Priority queue of wavefront grids. The heap holds only the fields
+// FlexWavefrontGrid::operator< compares plus a slot in grids_, and runs
+// the same std::push_heap/std::pop_heap steps std::priority_queue would,
+// so grids are popped in exactly the same order without moving whole
+// grids on every heap sift.
 class FlexWavefront
 {
  public:
-  bool empty() const { return wavefrontPQ_.empty(); }
-  const FlexWavefrontGrid& top() const { return wavefrontPQ_.top(); }
-  void pop() { wavefrontPQ_.pop(); }
-  void push(const FlexWavefrontGrid& in) { wavefrontPQ_.push(in); }
-  unsigned int size() const { return wavefrontPQ_.size(); }
-  void cleanup() { wavefrontPQ_.cleanup(); }
-  void fit() { wavefrontPQ_.fit(); }
+  bool empty() const { return heap_.empty(); }
+  const FlexWavefrontGrid& top() const { return grids_[heap_.front().slot]; }
+  void pop()
+  {
+    std::pop_heap(heap_.begin(), heap_.end(), KeyLess());
+    free_slots_.push_back(heap_.back().slot);
+    heap_.pop_back();
+  }
+  void push(const FlexWavefrontGrid& in)
+  {
+    unsigned int slot;
+    if (free_slots_.empty()) {
+      slot = grids_.size();
+      grids_.push_back(in);
+    } else {
+      slot = free_slots_.back();
+      free_slots_.pop_back();
+      grids_[slot] = in;
+    }
+    heap_.push_back(
+        {in.getCost(), in.getDist(), in.z(), in.getPathCost(), slot});
+    std::push_heap(heap_.begin(), heap_.end(), KeyLess());
+  }
+  unsigned int size() const { return heap_.size(); }
+  void cleanup()
+  {
+    heap_.clear();
+    grids_.clear();
+    free_slots_.clear();
+  }
+  void fit()
+  {
+    cleanup();
+    heap_.shrink_to_fit();
+    grids_.shrink_to_fit();
+    free_slots_.shrink_to_fit();
+  }
 
  private:
-  myPriorityQueue wavefrontPQ_;
+  struct Key
+  {
+    frCost cost;
+    frCoord dist;
+    frMIdx z;
+    frCost path_cost;
+    unsigned int slot;
+  };
+  struct KeyLess
+  {
+    bool operator()(const Key& a, const Key& b) const
+    {
+      return FlexWavefrontGrid::lessPriority(
+          a.cost, a.dist, a.z, a.path_cost, b.cost, b.dist, b.z, b.path_cost);
+    }
+  };
+
+  std::vector<Key> heap_;
+  std::vector<FlexWavefrontGrid> grids_;
+  std::vector<unsigned int> free_slots_;
 };
 }  // namespace drt
