@@ -165,6 +165,21 @@ class frTechObject
         len);
   }
 
+  // False when no isVia2ViaForbiddenLen or isViaForbiddenTurnLen query on the
+  // layer can be true.
+  bool hasVia2ViaForbiddenLen(int tableLayerIdx,
+                              const frNonDefaultRule* ndr) const
+  {
+    return hasRanges(ndr ? ndr->via2ViaForbiddenLen_ : via2ViaForbiddenLen_,
+                     tableLayerIdx);
+  }
+  bool hasViaForbiddenTurnLen(int tableLayerIdx,
+                              const frNonDefaultRule* ndr) const
+  {
+    return hasRanges(ndr ? ndr->viaForbiddenTurnLen_ : viaForbiddenTurnLen_,
+                     tableLayerIdx);
+  }
+
   bool isLine2LineForbiddenLen(int tableLayerIdx,
                                bool isZShape,
                                bool isCurrDirX,
@@ -308,6 +323,22 @@ class frTechObject
       retIdx += 1;
     }
     return retIdx;
+  }
+
+  // Whether any entry of the layer's table has a range. True for a layer
+  // outside the table, whose queries are up to the caller.
+  template <typename Table>
+  static bool hasRanges(const Table& table, int tableLayerIdx)
+  {
+    if (tableLayerIdx >= static_cast<int>(table.size())) {
+      return true;
+    }
+    for (const ForbiddenRanges& ranges : table[tableLayerIdx]) {
+      if (!ranges.empty()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool isIncluded(const ForbiddenRanges& intervals, const frCoord len)
