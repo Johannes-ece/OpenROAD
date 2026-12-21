@@ -3,10 +3,10 @@
 
 #include <algorithm>
 #include <bit>
-#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -79,7 +79,7 @@ void FlexGridGraph::printExpansion(const FlexWavefrontGrid& currGrid,
       "id {} parent_id {}\n", currGrid.getId(), currGrid.getParentId());
   dump_file_.flush();
 }
-std::optional<FlexWavefrontGrid> FlexGridGraph::expand(
+FlexWavefrontGrid FlexGridGraph::expand(
     FlexWavefrontGrid& currGrid,
     const Node& currNode,
     const Node& nextNode,
@@ -194,23 +194,8 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expand(
     nextWavefrontGrid.setSrcTaperBox(currGrid.getSrcTaperBox());
   }
   // update wavefront buffer
-  auto tailDir = nextWavefrontGrid.shiftAddBuffer(dir);
-  // non-buffer enablement is faster for ripup all
-  // commit grid prev direction if needed
-  bool accepted = true;
-  if (tailDir != frDirEnum::UNKNOWN) {
-    const auto tailIdx = getTailIdx(nextIdx, nextWavefrontGrid);
-    const frMIdx tailNodeIdx = getIdx(tailIdx.x(), tailIdx.y(), tailIdx.z());
-    const frDirEnum existing
-        = static_cast<frDirEnum>(nodes_[tailNodeIdx].prevDir);
-    if (existing == frDirEnum::UNKNOWN) {
-      nodes_[tailNodeIdx].prevDir = static_cast<uint8_t>(tailDir);
-      dirtyPrevDirs_.push_back(tailNodeIdx);
-    } else if (existing != tailDir) {
-      accepted = false;
-    }
-  }
-  if (accepted && debug_) {
+  nextWavefrontGrid.shiftAddBuffer(dir);
+  if (debug_) {
     nextWavefrontGrid.setId(curr_id_++);
     nextWavefrontGrid.setParentId(currGrid.getId());
     printExpansion(nextWavefrontGrid, "Pushing");
@@ -223,10 +208,27 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expand(
               << nextWavefrontGrid.getCost() << " g "
               << nextWavefrontGrid.getPathCost() << "\n";
   }
-  if (!accepted) {
-    return std::nullopt;
-  }
   return nextWavefrontGrid;
+}
+
+frMIdx FlexGridGraph::getTailNodeIdx(const FlexWavefrontGrid& currGrid,
+                                     frDirEnum& tailDir) const
+{
+  FlexWavefrontGrid grid = currGrid;
+  // Which direction is added does not matter, only what it pushes out.
+  tailDir = grid.shiftAddBuffer(frDirEnum::UNKNOWN);
+  if (tailDir == frDirEnum::UNKNOWN) {
+    return -1;
+  }
+  int gridX = currGrid.x();
+  int gridY = currGrid.y();
+  int gridZ = currGrid.z();
+  auto backTraceBuffer = currGrid.getBackTraceBuffer();
+  for (int i = 0; i < WAVEFRONTBUFFERSIZE - 1; ++i) {
+    getPrevSearchGrid(gridX, gridY, gridZ, getLastDir(backTraceBuffer));
+    backTraceBuffer >>= DIRBITSIZE;
+  }
+  return getIdx(gridX, gridY, gridZ);
 }
 
 std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
@@ -249,6 +251,15 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
     dirs = static_cast<uint8_t>(dirs & ~oppBit);
   }
   if (dirs == 0) {
+    return std::nullopt;
+  }
+  // Every successor pushes the same direction out of the back trace buffer,
+  // to be stored in the same node. If another path got there first, none of
+  // them is of use.
+  frDirEnum tailDir;
+  const frMIdx tailNodeIdx = getTailNodeIdx(currGrid, tailDir);
+  if (tailNodeIdx >= 0 && nodes_[tailNodeIdx].prevDir != 0
+      && static_cast<frDirEnum>(nodes_[tailNodeIdx].prevDir) != tailDir) {
     return std::nullopt;
   }
 
@@ -337,7 +348,11 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
       }
     }
 
-    const std::optional<FlexWavefrontGrid> next = expand(currGrid,
+    if (tailNodeIdx >= 0 && nodes_[tailNodeIdx].prevDir == 0) {
+      nodes_[tailNodeIdx].prevDir = static_cast<uint8_t>(tailDir);
+      dirtyPrevDirs_.push_back(tailNodeIdx);
+    }
+    const FlexWavefrontGrid next = expand(currGrid,
                                                          currNode,
                                                          nextNode,
                                                          stopX,
@@ -350,11 +365,8 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
                                                          dstMazeIdx2,
                                                          centerPt,
                                                          route_with_jumpers);
-    if (!next) {
-      continue;
-    }
-    if (best && *next < *best) {
-      wavefront_.push(*next);
+    if (best && next < *best) {
+      wavefront_.push(next);
     } else {
       if (best) {
         wavefront_.push(*best);
@@ -458,11 +470,9 @@ frCost FlexGridGraph::getEstCost(const FlexMazeIdx& next,
   return (minCostX + minCostY + minCostZ + bendCnt + forbiddenPenalty);
 }
 
-frDirEnum FlexGridGraph::getLastDir(
-    const std::bitset<WAVEFRONTBITSIZE>& buffer) const
+frDirEnum FlexGridGraph::getLastDir(const BackTraceBuffer buffer) const
 {
-  auto currDirVal = buffer.to_ulong() & 0b111u;
-  return static_cast<frDirEnum>(currDirVal);
+  return static_cast<frDirEnum>(buffer & 0b111u);
 }
 
 void FlexGridGraph::getNextGrid(frMIdx& gridX,
@@ -926,24 +936,6 @@ frMIdx FlexGridGraph::getUpperBoundIndex(const frVector<frCoord>& tracks,
   return it - tracks.begin();
 }
 
-FlexMazeIdx FlexGridGraph::getTailIdx(const FlexMazeIdx& currIdx,
-                                      const FlexWavefrontGrid& currGrid) const
-{
-  int gridX = currIdx.x();
-  int gridY = currIdx.y();
-  int gridZ = currIdx.z();
-  auto backTraceBuffer = currGrid.getBackTraceBuffer();
-  for (int i = 0; i < WAVEFRONTBUFFERSIZE; ++i) {
-    int currDirVal
-        = backTraceBuffer.to_ulong()
-          - ((backTraceBuffer.to_ulong() >> DIRBITSIZE) << DIRBITSIZE);
-    frDirEnum currDir = static_cast<frDirEnum>(currDirVal);
-    backTraceBuffer >>= DIRBITSIZE;
-    getPrevSearchGrid(gridX, gridY, gridZ, currDir);
-  }
-  return FlexMazeIdx(gridX, gridY, gridZ);
-}
-
 void FlexGridGraph::traceBackPath(const FlexWavefrontGrid& currGrid,
                                   std::vector<FlexMazeIdx>& path,
                                   std::vector<FlexMazeIdx>& root,
@@ -1056,12 +1048,23 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
 
   wavefront_.cleanup();
   // init wavefront
-  odb::Point currPt;
-  for (auto& idx : connComps) {
+  for (const auto& idx : connComps) {
     if (isDst(idx.x(), idx.y(), idx.z())) {
       path.emplace_back(idx.x(), idx.y(), idx.z());
       return true;
     }
+  }
+  // connComps holds many cells more than once. Sources never get a prevDir, so
+  // each copy would be expanded again, to no effect. The queue order is total
+  // but for the taper box, so with taper boxes leave the sources as they are.
+  std::vector<FlexMazeIdx> sources = connComps;
+  if (!(ndr_ && router_cfg_->AUTO_TAPER_NDR_NETS)) {
+    std::ranges::sort(sources, std::less<>{});
+    const auto dups = std::ranges::unique(sources);
+    sources.erase(dups.begin(), dups.end());
+  }
+  odb::Point currPt;
+  for (const auto& idx : sources) {
     getPoint(currPt, idx.x(), idx.y());
     frCoord currDist = odb::Point::manhattanDistance(currPt, centerPt);
     FlexWavefrontGrid currGrid(
