@@ -1058,6 +1058,9 @@ class FlexGridGraph
   frVector<Node> nodes_;
   // A* back direction per node (a frDirEnum; 0 is UNKNOWN).
   std::vector<uint8_t> prevDirs_;
+  // Indices of prevDirs_ set since the last resetPrevNodeDir(), so that it
+  // clears only those instead of the whole grid before every pin search.
+  std::vector<frMIdx> prevDirsSet_;
   std::vector<bool> srcs_;
   std::vector<bool> dsts_;
   std::vector<bool> guides_;
@@ -1090,7 +1093,11 @@ class FlexGridGraph
   // unsafe access, no idx check
   void setPrevAstarNodeDir(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
-    prevDirs_[getIdx(x, y, z)] = static_cast<uint8_t>(dir);
+    const frMIdx idx = getIdx(x, y, z);
+    if (prevDirs_[idx] == 0) {
+      prevDirsSet_.push_back(idx);
+    }
+    prevDirs_[idx] = static_cast<uint8_t>(dir);
   }
 
   // unsafe access, no check
