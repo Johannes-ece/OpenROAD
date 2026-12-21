@@ -40,8 +40,8 @@ jobs:
         run: |
           nix build "$RELEASE#openroad" -o base-openroad
           nix build "$RELEASE#opensta" -o base-opensta
-          nix build -L "$RECIPE#opensta" -o new-opensta
-          nix build -L "$RECIPE#openroad" -o new-openroad
+          nix build -L --no-write-lock-file "$RECIPE#opensta" -o new-opensta
+          nix build -L --no-write-lock-file "$RECIPE#openroad" -o new-openroad
           ./base-openroad/bin/openroad -version
           ./new-openroad/bin/openroad -version
 
