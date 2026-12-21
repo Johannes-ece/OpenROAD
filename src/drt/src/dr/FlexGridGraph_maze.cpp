@@ -787,6 +787,12 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
       printExpansion(currGrid, "Popping");
     }
     wavefront_.pop();
+    // The next grid popped is usually the new top: start loading its node
+    // while this one is expanded.
+    if (!wavefront_.empty()) {
+      const FlexWavefrontGrid& next = wavefront_.top();
+      prefetchNode(next.x(), next.y(), next.z());
+    }
     if (getPrevAstarNodeDir({currGrid.x(), currGrid.y(), currGrid.z()})
         != frDirEnum::UNKNOWN) {
       continue;

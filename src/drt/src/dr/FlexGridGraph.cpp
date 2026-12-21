@@ -97,7 +97,7 @@ void FlexGridGraph::initGrids(const frLayerCoordTrackPatternMap& xMap,
   srcs_.clear();
   dsts_.clear();
 
-  prevDirs_.resize(capacity * 3, false);
+  prevDirs_.resize(capacity, 0);
   srcs_.resize(capacity, false);
   dsts_.resize(capacity, false);
   guides_.clear();
@@ -527,7 +527,7 @@ void FlexGridGraph::resetDst()
 
 void FlexGridGraph::resetPrevNodeDir()
 {
-  prevDirs_.assign(prevDirs_.size(), false);
+  prevDirs_.assign(prevDirs_.size(), 0);
 }
 
 // print the grid graph with edge and vertex for debug purpose

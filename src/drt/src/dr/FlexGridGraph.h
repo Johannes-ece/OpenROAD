@@ -1056,7 +1056,8 @@ class FlexGridGraph
   static_assert(sizeof(Node) == 16);
 #endif
   frVector<Node> nodes_;
-  std::vector<bool> prevDirs_;
+  // A* back direction per node (a frDirEnum; 0 is UNKNOWN).
+  std::vector<uint8_t> prevDirs_;
   std::vector<bool> srcs_;
   std::vector<bool> dsts_;
   std::vector<bool> guides_;
@@ -1089,19 +1090,21 @@ class FlexGridGraph
   // unsafe access, no idx check
   void setPrevAstarNodeDir(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
-    auto baseIdx = 3 * getIdx(x, y, z);
-    prevDirs_[baseIdx] = ((uint16_t) dir >> 2) & 1;
-    prevDirs_[baseIdx + 1] = ((uint16_t) dir >> 1) & 1;
-    prevDirs_[baseIdx + 2] = ((uint16_t) dir) & 1;
+    prevDirs_[getIdx(x, y, z)] = static_cast<uint8_t>(dir);
   }
 
   // unsafe access, no check
   frDirEnum getPrevAstarNodeDir(const FlexMazeIdx& idx) const
   {
-    auto baseIdx = 3 * getIdx(idx.x(), idx.y(), idx.z());
-    return (frDirEnum) (((uint16_t) (prevDirs_[baseIdx]) << 2)
-                        + ((uint16_t) (prevDirs_[baseIdx + 1]) << 1)
-                        + ((uint16_t) (prevDirs_[baseIdx + 2]) << 0));
+    return static_cast<frDirEnum>(prevDirs_[getIdx(idx.x(), idx.y(), idx.z())]);
+  }
+  // Hint the CPU to load the node data the search reads first when it
+  // expands (x, y, z). Has no effect on results.
+  void prefetchNode(frMIdx x, frMIdx y, frMIdx z) const
+  {
+    const frMIdx idx = getIdx(x, y, z);
+    __builtin_prefetch(&nodes_[idx]);
+    __builtin_prefetch(&prevDirs_[idx]);
   }
 
   // unsafe access, no check
