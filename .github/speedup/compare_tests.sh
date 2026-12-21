@@ -17,8 +17,10 @@ for v in base new; do
 done
 # Each copy's directory is replaced by @ROOT@, since tests write absolute
 # paths into logs and scripts.
+# Date comments (e.g. the header of written SDC) are dropped.
 norm() {
-  sed -e "s#$out/base#@ROOT@#g" -e "s#$out/new#@ROOT@#g" "$1"
+  sed -e "s#$out/base#@ROOT@#g" -e "s#$out/new#@ROOT@#g" \
+    -e '/^# \(Mon\|Tue\|Wed\|Thu\|Fri\|Sat\|Sun\) [A-Z][a-z][a-z] [ 0-9][0-9] [0-9:]* [0-9]*$/d' "$1"
 }
 filt() {
   norm "$1" | grep -v -E 'elapsed time|cpu time|memory =|peak =|[Rr]untime|seconds|^OpenROAD |Features included|license|^This program|^Copyright|GNU'
