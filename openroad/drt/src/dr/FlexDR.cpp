@@ -2,6 +2,7 @@
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
 #include "dr/FlexDR.h"
+#include "dr/DrtProf.h"
 
 #include <sys/stat.h>
 
@@ -272,6 +273,7 @@ int FlexDRWorker::main(frDesign* design)
     }
   }
   if (!skipRouting_) {
+    ProfScope ps_(5);
     init(design);
   }
   high_resolution_clock::time_point t1 = high_resolution_clock::now();
@@ -280,7 +282,7 @@ int FlexDRWorker::main(frDesign* design)
   }
   high_resolution_clock::time_point t2 = high_resolution_clock::now();
   const int num_markers = getNumMarkers();
-  cleanup();
+  { ProfScope ps_(7); cleanup(); }
   high_resolution_clock::time_point t3 = high_resolution_clock::now();
 
   using std::chrono::duration;
@@ -868,6 +870,7 @@ void FlexDR::endWorkersBatch(
 {
   ProfileTask profile("DR:end_batch");
   // single thread
+  ProfScope ps_(6);
   for (auto& worker : workers_batch) {
     if (worker->end(getDesign())) {
       numWorkUnits_ += 1;

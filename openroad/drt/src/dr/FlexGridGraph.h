@@ -1080,6 +1080,15 @@ class FlexGridGraph
   void resetPrevNodeDir();
   void resetSrc();
   void resetDst();
+  uint64_t st_pops_=0,st_exp_=0,st_push_=0; unsigned st_cost_=0,st_path_=0;
+  bool searchImpl(std::vector<FlexMazeIdx>& connComps,
+              drPin* nextPin,
+              std::vector<FlexMazeIdx>& path,
+              FlexMazeIdx& ccMazeIdx1,
+              FlexMazeIdx& ccMazeIdx2,
+              const odb::Point& centerPt,
+              std::map<FlexMazeIdx, frBox3D*>& mazeIdx2TaperBox,
+              bool route_with_jumpers);
   bool search(std::vector<FlexMazeIdx>& connComps,
               drPin* nextPin,
               std::vector<FlexMazeIdx>& path,

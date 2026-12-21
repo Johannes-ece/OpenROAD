@@ -2502,7 +2502,9 @@ class frNonDefaultRule
   std::vector<std::array<ForbiddenRanges, 4>> viaForbiddenTurnLen_;
 
   friend class FlexRP;
+  friend class FlexGridGraph;
   friend class frTechObject;
+  friend class FlexGridGraph;
 };
 
 }  // namespace drt

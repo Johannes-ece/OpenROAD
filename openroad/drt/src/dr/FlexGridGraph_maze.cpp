@@ -19,6 +19,7 @@
 #include "db/drObj/drPin.h"
 #include "db/tech/frLayer.h"
 #include "dr/FlexDR.h"
+#include "dr/DrtProf.h"
 #include "dr/FlexGridGraph.h"
 #include "dr/FlexMazeTypes.h"
 #include "dr/FlexWavefront.h"
@@ -366,10 +367,10 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
                                                          centerPt,
                                                          route_with_jumpers);
     if (best && next < *best) {
-      wavefront_.push(next);
+      st_push_++, wavefront_.push(next);
     } else {
       if (best) {
-        wavefront_.push(*best);
+        st_push_++, wavefront_.push(*best);
       }
       best = next;
     }
@@ -377,7 +378,7 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
   // Queuing the best successor would only have it popped next when it
   // outranks the queue top. On a tie it is queued, so the queue decides.
   if (best && !wavefront_.empty() && !(wavefront_.top() < *best)) {
-    wavefront_.push(*best);
+    st_push_++, wavefront_.push(*best);
     best.reset();
   }
   return best;
@@ -1009,7 +1010,7 @@ FlexWavefrontGrid FlexGridGraph::takeNext(
   return next;
 }
 
-bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
+bool FlexGridGraph::searchImpl(std::vector<FlexMazeIdx>& connComps,
                            drPin* nextPin,
                            std::vector<FlexMazeIdx>& path,
                            FlexMazeIdx& ccMazeIdx1,
@@ -1088,7 +1089,7 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
       currGrid.setId(curr_id_++);
       printExpansion(currGrid, "Pushing");
     }
-    wavefront_.push(currGrid);
+    st_push_++, wavefront_.push(currGrid);
   }
   // The successor to process next when it bypasses the queue.
   std::optional<FlexWavefrontGrid> bypass;
@@ -1099,9 +1100,12 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
     }
     const frMIdx currNodeIdx = getIdx(currGrid.x(), currGrid.y(), currGrid.z());
     const Node& currNode = nodes_[currNodeIdx];
+    st_pops_++;
     if (currNode.prevDir != 0) {
       continue;
     }
+    st_exp_++;
+    st_cost_ = currGrid.getCost(); st_path_ = currGrid.getPathCost();
     if (graphics_) {
       graphics_->searchNode(this, currGrid);
     }
@@ -1126,4 +1130,43 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
   return false;
 }
 
+
+template <class T> static void wv(FILE* f,const T* p,size_t n){ uint64_t k=n; fwrite(&k,8,1,f); if(n) fwrite(p,sizeof(T),n,f);}
+static void wranges(FILE* f,const ForbiddenRanges& r){ std::vector<int> v; for(auto& x:r){v.push_back(x.first);v.push_back(x.second);} wv(f,v.data(),v.size()); }
+bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps, drPin* nextPin, std::vector<FlexMazeIdx>& path, FlexMazeIdx& cc1, FlexMazeIdx& cc2, const odb::Point& centerPt, std::map<FlexMazeIdx, frBox3D*>& tb, bool jump)
+{
+  auto& P=g_drtprof;
+  if(!P.dir) return searchImpl(connComps,nextPin,path,cc1,cc2,centerPt,tb,jump);
+  const uint64_t id=P.searches++;
+  FILE* f=nullptr;
+  if(id%P.every==(uint64_t)P.every/2){
+    char b[512]; snprintf(b,512,"%s/s%07lu.bin",P.dir,id); f=fopen(b,"wb");
+    frMIdx xD,yD,zD; getDim(xD,yD,zD);
+    FlexMazeIdx d1(xD-1,yD-1,zD-1),d2(0,0,0);
+    for(auto& ap:nextPin->getAccessPatterns()){auto mi=ap->getMazeIdx(); d1.set(std::min(d1.x(),mi.x()),std::min(d1.y(),mi.y()),std::min(d1.z(),mi.z())); d2.set(std::max(d2.x(),mi.x()),std::max(d2.y(),mi.y()),std::max(d2.z(),mi.z()));}
+    int h[40]={0}; int k=0;
+    h[k++]=node_x_lo_;h[k++]=node_x_hi_;h[k++]=node_y_lo_;h[k++]=node_y_hi_;h[k++]=spare_line_start_;h[k++]=defaultGuide_;
+    h[k++]=ggDRCCost_;h[k++]=ggMarkerCost_;h[k++]=ggFixedShapeCost_;h[k++]=router_cfg_->GRIDCOST;h[k++]=router_cfg_->GUIDECOST;h[k++]=router_cfg_->BLOCKCOST;
+    h[k++]=router_cfg_->USENONPREFTRACKS;h[k++]=router_cfg_->BOTTOM_ROUTING_LAYER;h[k++]=router_cfg_->AUTO_TAPER_NDR_NETS;h[k++]=drWorker_->getDRIter();
+    h[k++]=dieBox_.xMin();h[k++]=dieBox_.yMin();h[k++]=dieBox_.xMax();h[k++]=dieBox_.yMax();
+    h[k++]=d1.x();h[k++]=d1.y();h[k++]=d1.z();h[k++]=d2.x();h[k++]=d2.y();h[k++]=d2.z();h[k++]=centerPt.x();h[k++]=centerPt.y();h[k++]=jump;h[k++]=ndr_!=nullptr;h[k++]=getTech()->getTopLayerNum();
+    wv(f,h,40);
+    wv(f,xCoords_.data(),xCoords_.size());wv(f,yCoords_.data(),yCoords_.size());wv(f,zCoords_.data(),zCoords_.size());wv(f,zHeights_.data(),zHeights_.size());
+    std::vector<int> dirs,minw,uni,hor,w; for(int z=0;z<zD;z++){dirs.push_back(getZDir(z)==dbTechLayerDir::HORIZONTAL);auto l=getTech()->getLayer(getLayerNum(z));minw.push_back(l->getMinWidth());uni.push_back(l->isUnidirectional());hor.push_back(l->isHorizontal());w.push_back(ndr_&&ndr_->getWidth(z)>(int)l->getWidth()?ndr_->getWidth(z)/2:0);}
+    wv(f,dirs.data(),zD);wv(f,minw.data(),zD);wv(f,uni.data(),zD);wv(f,hor.data(),zD);wv(f,w.data(),zD);
+    wv(f,line_base_.data(),line_base_.size());wv(f,line_start_.data(),line_start_.size());wv(f,nodes_.data(),nodes_.size());
+    auto T=getTech(); uint64_t nz=T->via2ViaForbiddenLen_.size(); wv(f,&nz,1);
+    for(size_t z=0;z<nz;z++){ for(int e=0;e<8;e++) wranges(f,(ndr_?ndr_->via2ViaForbiddenLen_:T->via2ViaForbiddenLen_)[z][e]); for(int e=0;e<4;e++) wranges(f,(ndr_?ndr_->viaForbiddenTurnLen_:T->viaForbiddenTurnLen_)[z][e]); wv(f,T->via2ViaPrlLen_[z].data(),8);}
+    std::vector<int> cc; for(auto& c:connComps){cc.push_back(c.x());cc.push_back(c.y());cc.push_back(c.z());} wv(f,cc.data(),cc.size());
+    std::vector<int> tx; if(ndr_&&router_cfg_->AUTO_TAPER_NDR_NETS) for(auto& c:connComps){auto it=tb.find(c); if(it!=tb.end()){auto* q=it->second; tx.insert(tx.end(),{c.x(),c.y(),c.z(),q->xMin(),q->yMin(),q->xMax(),q->yMax(),q->zLow(),q->zHigh()});}} wv(f,tx.data(),tx.size());
+    std::vector<int> dx; if(dstTaperBox_){auto* q=dstTaperBox_; dx={q->xMin(),q->yMin(),q->xMax(),q->yMax(),q->zLow(),q->zHigh()};} wv(f,dx.data(),dx.size());
+  }
+  st_pops_=st_exp_=st_push_=0; const size_t nsrc=connComps.size();
+  const uint64_t t0=__rdtsc();
+  bool ok=searchImpl(connComps,nextPin,path,cc1,cc2,centerPt,tb,jump);
+  const uint64_t dt=__rdtsc()-t0; P.t[0]+=dt; P.n[0]++;
+  { std::lock_guard<std::mutex> g(P.m); fprintf(P.csv,"%lu,%d,%zu,%zu,%lu,%lu,%lu,%u,%zu,%u,%u,%lu,%d,%d,%d\n",id,drWorker_->getDRIter(),nodes_.size(),nsrc,st_pops_,st_exp_,st_push_,wavefront_.size(),dirtyPrevDirs_.size(),st_cost_,st_path_,dt,ok,ndr_!=nullptr,(int)path.size()); }
+  if(f){ std::vector<int> p; for(auto& c:path){p.push_back(c.x());p.push_back(c.y());p.push_back(c.z());} p.push_back(ok); wv(f,p.data(),p.size()); std::vector<int> r; for(size_t i=nsrc;i<connComps.size();i++){r.push_back(connComps[i].x());r.push_back(connComps[i].y());r.push_back(connComps[i].z());} wv(f,r.data(),r.size()); uint64_t q[4]={st_pops_,st_exp_,st_push_,dt}; wv(f,q,4); fclose(f);}
+  return ok;
+}
 }  // namespace drt

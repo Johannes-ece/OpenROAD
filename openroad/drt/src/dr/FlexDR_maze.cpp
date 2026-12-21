@@ -36,6 +36,7 @@
 #include "db/obj/frVia.h"
 #include "db/tech/frConstraint.h"
 #include "db/tech/frViaDef.h"
+#include "dr/DrtProf.h"
 #include "dr/FlexDR.h"
 #include "dr/FlexMazeTypes.h"
 #include "frBaseTypes.h"
@@ -1661,6 +1662,7 @@ bool FlexDRWorker::mazeIterInit_sortRerouteQueue(
 
 void FlexDRWorker::mazeNetInit(drNet* net)
 {
+  ProfScope ps_(1);
   gridGraph_.resetStatus();
   gridGraph_.setNDR(net->getFrNet()->getNondefaultRule());
   // Routing watermark: if this net is a watermark net, inflate the
@@ -1688,7 +1690,7 @@ void FlexDRWorker::mazeNetInit(drNet* net)
 
 void FlexDRWorker::mazeNetEnd(drNet* net)
 {
-  // add term / instterm cost back when net is about to end
+  ProfScope ps_(2);
   initMazeCost_terms(net->getFrNetTerms(), true, true);
   if (isFollowGuide()) {
     initMazeCost_guide_helper(net, false);
@@ -1799,11 +1801,12 @@ void FlexDRWorker::writeGCPatchesToDRWorker(
 
 void FlexDRWorker::route_queue()
 {
+  ProfScope ps_(10);
   std::queue<RouteQueueEntry> rerouteQueue;
 
   if (needRecheck_) {
     gcWorker_->setEnableSurgicalFix(true);
-    gcWorker_->main();
+    { ProfScope pg_(3); gcWorker_->main(); }
     writeGCPatchesToDRWorker();
     gcWorker_->clearPWires();
     setMarkers(gcWorker_->getMarkers());
@@ -1842,7 +1845,7 @@ void FlexDRWorker::route_queue()
   // end
   gcWorker_->resetTargetNet();
   gcWorker_->setEnableSurgicalFix(true);
-  gcWorker_->main();
+  { ProfScope pg_(3); gcWorker_->main(); }
   // write back GC patches
   writeGCPatchesToDRWorker();
 
@@ -1987,7 +1990,7 @@ bool FlexDRWorker::route_queue_markersGrew(const int num_routed)
 {
   gcWorker_->resetTargetNet();
   gcWorker_->setEnableSurgicalFix(false);
-  gcWorker_->main();
+  { ProfScope pg_(3); gcWorker_->main(); }
   const auto num_markers = std::ranges::count_if(
       gcWorker_->getMarkers(),
       [this](const auto& m) { return getDrcBox().intersects(m->getBBox()); });
@@ -2113,7 +2116,7 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
       if (gcWorker_->setTargetNet(net)) {
         gcWorker_->updateDRNet(net);
         gcWorker_->setEnableSurgicalFix(true);
-        gcWorker_->main();
+        { ProfScope pg_(3); gcWorker_->main(); }
         modEolCosts_poly(gcWorker_->getTargetNet(), ModCostType::addRouteShape);
         // write back GC patches
         drNet* currNet = net;
@@ -2180,7 +2183,7 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
           gcWorker_->setTargetNet(net->getFrNet());
           gcWorker_->updateDRNet(net);
           gcWorker_->setEnableSurgicalFix(true);
-          gcWorker_->main();
+          { ProfScope pg_(3); gcWorker_->main(); }
           if (gcWorker_->getMarkers().empty()) {
             net->setModified(true);
             writeGCPatchesToDRWorker();
@@ -2198,12 +2201,12 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
         if (obj->typeId() == frcNet) {
           auto net = static_cast<frNet*>(obj);
           if (gcWorker_->setTargetNet(net)) {
-            gcWorker_->main();
+            { ProfScope pg_(3); gcWorker_->main(); }
             didCheck = true;
           }
         } else {
           if (gcWorker_->setTargetNet(obj)) {
-            gcWorker_->main();
+            { ProfScope pg_(3); gcWorker_->main(); }
             didCheck = true;
           }
         }
@@ -3413,7 +3416,7 @@ bool FlexDRWorker::routeNet(drNet* net, std::vector<FlexMazeIdx>& paths)
 {
   //  ProfileTask profile("DR:routeNet");
 
-  // Verify if net has jumpers
+  ProfScope ps_(8);
   const bool route_with_jumpers = net->getFrNet()->hasJumpers();
   if (net->getPins().size() <= 1) {
     return true;

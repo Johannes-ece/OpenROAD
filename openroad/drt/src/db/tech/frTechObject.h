@@ -398,5 +398,6 @@ class frTechObject
   bool hasMinStepConstraint_ = false;
 
   friend class FlexRP;
+  friend class FlexGridGraph;
 };
 }  // namespace drt

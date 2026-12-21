@@ -186,6 +186,7 @@ cc_library(
         "src/AbstractGraphicsFactory.h",
         "src/dr/AbstractDRGraphics.h",
         "src/dr/DRWorkerGCContext.h",
+        "src/dr/DrtProf.h",
         "src/dr/FlexDR.h",
         "src/dr/FlexGridGraph.h",
         "src/dr/FlexWavefront.h",
