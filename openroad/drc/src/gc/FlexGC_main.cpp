@@ -723,12 +723,8 @@ bool FlexGCWorker::Impl::checkMetalSpacing_short_skipFixed(
   if (gtl::delta(markerRect, gtl::VERTICAL) == 0) {
     gtl::bloat(bloatMarkerRect, gtl::VERTICAL, 1);
   }
-  using boost::polygon::operators::operator&;
-  auto& polys1 = net1->getPolygons(layerNum, false);
-  auto intersection_polys1 = polys1 & bloatMarkerRect;
-  auto& polys2 = net2->getPolygons(layerNum, false);
-  auto intersection_polys2 = polys2 & bloatMarkerRect;
-  return gtl::empty(intersection_polys1) && gtl::empty(intersection_polys2);
+  return !net1->hasRouteOverlap(layerNum, bloatMarkerRect)
+         && !net2->hasRouteOverlap(layerNum, bloatMarkerRect);
 }
 
 bool FlexGCWorker::Impl::checkMetalSpacing_short_skipSameNet(
