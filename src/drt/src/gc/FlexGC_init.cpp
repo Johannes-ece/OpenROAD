@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -722,32 +724,39 @@ void FlexGCWorker::Impl::initNet_pins_polygonEdges(gcNet* net)
   }
 }
 namespace {
-bool isPolygonCorner(const frCoord x,
-                     const frCoord y,
-                     const gtl::polygon_90_set_data<frCoord>& poly_set)
+PolygonVertices polygonVertices(
+    const gtl::polygon_90_set_data<frCoord>& poly_set)
 {
   std::vector<gtl::polygon_90_with_holes_data<frCoord>> polygons;
   poly_set.get(polygons);
+  PolygonVertices vertices;
   for (const auto& polygon : polygons) {
     for (const auto& pt : polygon) {
-      if (pt.x() == x && pt.y() == y) {
-        return true;
-      }
+      vertices.emplace_back(pt.x(), pt.y());
     }
     for (auto hole_itr = polygon.begin_holes(); hole_itr != polygon.end_holes();
          ++hole_itr) {
       for (const auto& pt : (*hole_itr)) {
-        if (pt.x() == x && pt.y() == y) {
-          return true;
-        }
+        vertices.emplace_back(pt.x(), pt.y());
       }
     }
   }
-  return false;
+  std::ranges::sort(vertices);
+  return vertices;
+}
+
+bool isPolygonCorner(const frCoord x,
+                     const frCoord y,
+                     const PolygonVertices& vertices)
+{
+  return std::ranges::binary_search(vertices, std::make_pair(x, y));
 }
 }  // namespace
-void FlexGCWorker::Impl::initNet_pins_polygonCorners_helper(gcNet* net,
-                                                            gcPin* pin)
+
+void FlexGCWorker::Impl::initNet_pins_polygonCorners_helper(
+    gcNet* net,
+    gcPin* pin,
+    std::vector<std::optional<PolygonVertices>>& fixed_vertices)
 {
   for (auto& edges : pin->getPolygonEdges()) {
     std::vector<std::unique_ptr<gcCorner>> tmpCorners;
@@ -821,9 +830,14 @@ void FlexGCWorker::Impl::initNet_pins_polygonCorners_helper(gcNet* net,
         }
 
       } else {
-        currCorner->setFixed(isPolygonCorner(currCorner->x(),
-                                             currCorner->y(),
-                                             net->getPolygons(true)[layerNum]));
+        // The vertices of the net's fixed polygons are found once per layer
+        // instead of forming the polygons again for every corner.
+        std::optional<PolygonVertices>& vertices = fixed_vertices[layerNum];
+        if (!vertices) {
+          vertices = polygonVertices(net->getPolygons(true)[layerNum]);
+        }
+        currCorner->setFixed(
+            isPolygonCorner(currCorner->x(), currCorner->y(), *vertices));
       }
       // currCorner->setFixed(prevEdge->isFixed() && nextEdge->isFixed());
 
@@ -846,9 +860,10 @@ void FlexGCWorker::Impl::initNet_pins_polygonCorners_helper(gcNet* net,
 void FlexGCWorker::Impl::initNet_pins_polygonCorners(gcNet* net)
 {
   int numLayers = getTech()->getLayers().size();
+  std::vector<std::optional<PolygonVertices>> fixed_vertices(numLayers);
   for (int i = 0; i < numLayers; i++) {
     for (auto& pin : net->getPins(i)) {
-      initNet_pins_polygonCorners_helper(net, pin.get());
+      initNet_pins_polygonCorners_helper(net, pin.get(), fixed_vertices);
     }
   }
 }

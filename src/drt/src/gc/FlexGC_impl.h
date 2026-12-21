@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -71,6 +72,9 @@ class FlexGCWorkerRegionQuery
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Sorted vertices of all polygons and holes of a polygon set.
+using PolygonVertices = std::vector<std::pair<frCoord, frCoord>>;
 
 class FlexGCWorker::Impl
 {
@@ -199,7 +203,12 @@ class FlexGCWorker::Impl
       const std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedPolygonEdges);
   void initNet_pins_polygonCorners(gcNet* net);
-  void initNet_pins_polygonCorners_helper(gcNet* net, gcPin* pin);
+  // fixed_vertices[layer] caches the vertices of net's fixed polygons on
+  // that layer; it is filled when first needed.
+  void initNet_pins_polygonCorners_helper(
+      gcNet* net,
+      gcPin* pin,
+      std::vector<std::optional<PolygonVertices>>& fixed_vertices);
   void initNet_pins_maxRectangles(gcNet* net);
   void initNet_pins_maxRectangles_getFixedMaxRectangles(
       gcNet* net,
