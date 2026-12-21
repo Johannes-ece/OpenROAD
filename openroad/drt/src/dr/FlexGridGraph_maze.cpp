@@ -2,6 +2,7 @@
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -13,7 +14,9 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "db/drObj/drPin.h"
@@ -79,20 +82,19 @@ void FlexGridGraph::printExpansion(const FlexWavefrontGrid& currGrid,
       "id {} parent_id {}\n", currGrid.getId(), currGrid.getParentId());
   dump_file_.flush();
 }
-FlexWavefrontGrid FlexGridGraph::expand(
-    FlexWavefrontGrid& currGrid,
-    const Node& currNode,
-    const Node& nextNode,
-    frMIdx gridX,
-    frMIdx gridY,
-    frMIdx gridZ,
-    frCoord edgeLength,
-    frLayer* layer,
-    const frDirEnum& dir,
-    const FlexMazeIdx& dstMazeIdx1,
-    const FlexMazeIdx& dstMazeIdx2,
-    const odb::Point& centerPt,
-    bool route_with_jumpers)
+FlexWavefrontGrid FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
+                                        const Node& currNode,
+                                        const Node& nextNode,
+                                        frMIdx gridX,
+                                        frMIdx gridY,
+                                        frMIdx gridZ,
+                                        frCoord edgeLength,
+                                        frLayer* layer,
+                                        const frDirEnum& dir,
+                                        const FlexMazeIdx& dstMazeIdx1,
+                                        const FlexMazeIdx& dstMazeIdx2,
+                                        const odb::Point& centerPt,
+                                        bool route_with_jumpers)
 {
   FlexMazeIdx nextIdx(gridX, gridY, gridZ);
   // A planar step may cross pass-through nodes: stepLength spans the whole
@@ -353,18 +355,18 @@ std::optional<FlexWavefrontGrid> FlexGridGraph::expandWavefront(
       dirtyPrevDirs_.push_back(tailNodeIdx);
     }
     const FlexWavefrontGrid next = expand(currGrid,
-                                                         currNode,
-                                                         nextNode,
-                                                         stopX,
-                                                         stopY,
-                                                         nextZ,
-                                                         edgeLength,
-                                                         layer,
-                                                         dir,
-                                                         dstMazeIdx1,
-                                                         dstMazeIdx2,
-                                                         centerPt,
-                                                         route_with_jumpers);
+                                          currNode,
+                                          nextNode,
+                                          stopX,
+                                          stopY,
+                                          nextZ,
+                                          edgeLength,
+                                          layer,
+                                          dir,
+                                          dstMazeIdx1,
+                                          dstMazeIdx2,
+                                          centerPt,
+                                          route_with_jumpers);
     if (best && next < *best) {
       wavefront_.push(next);
     } else {
@@ -425,11 +427,30 @@ frCost FlexGridGraph::getEstCost(const FlexMazeIdx& next,
   if (gridZ == dstMazeIdx1.z() && dstMazeIdx1.z() == dstMazeIdx2.z()) {
   }
 
+  const bool isForbidden = isForbiddenNearDst(next, dstMazeIdx1, dstMazeIdx2);
+  if (isForbidden) {
+    if (drWorker_->getDRIter() >= 3) {
+      forbiddenPenalty = 2 * ggMarkerCost_ * edgeLength;
+    } else {
+      forbiddenPenalty = 2 * ggDRCCost_ * edgeLength;
+    }
+  }
+  return (minCostX + minCostY + minCostZ + bendCnt + forbiddenPenalty);
+}
+
+bool FlexGridGraph::isForbiddenNearDst(const FlexMazeIdx& next,
+                                       const FlexMazeIdx& dstMazeIdx1,
+                                       const FlexMazeIdx& dstMazeIdx2) const
+{
+  const int gridX = next.x();
+  const int gridY = next.y();
+  const int gridZ = next.z();
+  odb::Point dstPoint1;
+  getPoint(dstPoint1, dstMazeIdx1.x(), dstMazeIdx1.y());
   odb::Point nextPoint;
   getPoint(nextPoint, gridX, gridY);
   // avoid propagating to location that will cause forbidden via spacing to
   // boundary pin
-  bool isForbidden = false;
   if (dstMazeIdx1.z() == dstMazeIdx2.z() && gridZ == dstMazeIdx1.z()) {
     auto layerNum = (gridZ + 1) * 2;
     auto layer = getTech()->getLayer(layerNum);
@@ -444,7 +465,7 @@ frCost FlexGridGraph::getEstCost(const FlexMazeIdx& next,
             && (layerNum + 2 > getTech()->getTopLayerNum()
                 || getTech()->isVia2ViaForbiddenLen(
                     gridZ + 1, true, true, false, gap, ndr_))) {
-          isForbidden = true;
+          return true;
         }
       } else if (!isH && dstMazeIdx1.x() == dstMazeIdx2.x()) {
         auto gap = abs(nextPoint.x() - dstPoint1.x());
@@ -455,19 +476,12 @@ frCost FlexGridGraph::getEstCost(const FlexMazeIdx& next,
             && (layerNum + 2 > getTech()->getTopLayerNum()
                 || getTech()->isVia2ViaForbiddenLen(
                     gridZ + 1, true, true, true, gap, ndr_))) {
-          isForbidden = true;
+          return true;
         }
       }
     }
   }
-  if (isForbidden) {
-    if (drWorker_->getDRIter() >= 3) {
-      forbiddenPenalty = 2 * ggMarkerCost_ * edgeLength;
-    } else {
-      forbiddenPenalty = 2 * ggDRCCost_ * edgeLength;
-    }
-  }
-  return (minCostX + minCostY + minCostZ + bendCnt + forbiddenPenalty);
+  return false;
 }
 
 frDirEnum FlexGridGraph::getLastDir(const BackTraceBuffer buffer) const
@@ -784,14 +798,12 @@ frCost FlexGridGraph::getNodeEdgeCost(const Node& currNode,
             ? currNode
             : nextNode;
   bool gridCost = false;
-  bool apCost = false;
   bool blockCost = false;
   bool drcCost = false;
   bool markerCost = false;
   bool shapeCost = false;
   if (dir == frDirEnum::E || dir == frDirEnum::W) {
-    gridCost = edgeNode.hasGridCostEast != 0;
-    apCost = edgeNode.hasApCostEast != 0;
+    gridCost = edgeNode.hasEdgeCostEast != 0;
     blockCost = edgeNode.isBlockedEast != 0;
     drcCost = considerNDR ? (nextNode.routeShapeCostPlanar
                              | nextNode.routeShapeCostPlanarNDR)
@@ -803,8 +815,7 @@ frCost FlexGridGraph::getNodeEdgeCost(const Node& currNode,
                                   != 0
                             : nextNode.fixedShapeCostPlanarHorz != 0;
   } else if (dir == frDirEnum::N || dir == frDirEnum::S) {
-    gridCost = edgeNode.hasGridCostNorth != 0;
-    apCost = edgeNode.hasApCostNorth != 0;
+    gridCost = edgeNode.hasEdgeCostNorth != 0;
     blockCost = edgeNode.isBlockedNorth != 0;
     drcCost = considerNDR ? (nextNode.routeShapeCostPlanar
                              | nextNode.routeShapeCostPlanarNDR)
@@ -816,17 +827,14 @@ frCost FlexGridGraph::getNodeEdgeCost(const Node& currNode,
                                   != 0
                             : nextNode.fixedShapeCostPlanarVert != 0;
   } else {
-    gridCost = edgeNode.hasGridCostUp != 0;
-    apCost = edgeNode.hasApCostUp != 0;
+    gridCost = edgeNode.hasEdgeCostUp != 0;
     blockCost = edgeNode.isBlockedUp != 0;
     drcCost = considerNDR
                   ? (edgeNode.routeShapeCostVia | edgeNode.routeShapeCostViaNDR)
                         != 0
                   : edgeNode.routeShapeCostVia != 0;
     markerCost = edgeNode.markerCostVia != 0;
-    if (edgeNode.overrideShapeCostVia) {
-      shapeCost = false;
-    } else if (considerNDR) {
+    if (considerNDR) {
       shapeCost
           = (edgeNode.fixedShapeCostVia | edgeNode.fixedShapeCostViaNDR) != 0;
     } else {
@@ -837,8 +845,7 @@ frCost FlexGridGraph::getNodeEdgeCost(const Node& currNode,
   const frUInt4 jumper_cost = route_with_jumpers ? 10 : 1;
 
   if constexpr (!kWatermark) {
-    return edgeLength
-           + (gridCost || apCost ? router_cfg_->GRIDCOST * edgeLength : 0)
+    return edgeLength + (gridCost ? router_cfg_->GRIDCOST * edgeLength : 0)
            + (drcCost ? ggDRCCost_ * edgeLength : 0)
            + (markerCost ? ggMarkerCost_ * edgeLength : 0)
            + (shapeCost ? ggFixedShapeCost_ * edgeLength : 0)
@@ -847,9 +854,8 @@ frCost FlexGridGraph::getNodeEdgeCost(const Node& currNode,
            + (!guideCost ? (router_cfg_->GUIDECOST * jumper_cost) * edgeLength
                          : 0);
   } else {
-    uint64_t gridCostVal = (gridCost || apCost)
-                               ? uint64_t{router_cfg_->GRIDCOST} * edgeLength
-                               : 0;
+    uint64_t gridCostVal
+        = gridCost ? uint64_t{router_cfg_->GRIDCOST} * edgeLength : 0;
     if (isWrongWayEdge(gridZ, dir)) {
       gridCostVal
           = scaledWatermarkCost(uint64_t{router_cfg_->GRIDCOST} * edgeLength,
@@ -1009,6 +1015,517 @@ FlexWavefrontGrid FlexGridGraph::takeNext(
   return next;
 }
 
+void FlexGridGraph::initCompactSearch(CompactSearch& search,
+                                      const FlexMazeIdx& dst_idx1,
+                                      const FlexMazeIdx& dst_idx2,
+                                      const odb::Point& center_pt,
+                                      const bool route_with_jumpers) const
+{
+  odb::Point dst_pt1, dst_pt2;
+  getPoint(dst_pt1, dst_idx1.x(), dst_idx1.y());
+  getPoint(dst_pt2, dst_idx2.x(), dst_idx2.y());
+  search.est_x.resize(xCoords_.size());
+  search.dist_x.resize(xCoords_.size());
+  for (frMIdx x = node_x_lo_; x <= node_x_hi_; ++x) {
+    const frCoord coord = xCoords_[x];
+    search.est_x[x] = std::max({dst_pt1.x() - coord, coord - dst_pt2.x(), 0});
+    search.dist_x[x] = std::abs(coord - center_pt.x());
+  }
+  search.est_y.resize(yCoords_.size());
+  search.dist_y.resize(yCoords_.size());
+  for (frMIdx y = node_y_lo_; y <= node_y_hi_; ++y) {
+    const frCoord coord = yCoords_[y];
+    search.est_y[y] = std::max({dst_pt1.y() - coord, coord - dst_pt2.y(), 0});
+    search.dist_y[y] = std::abs(coord - center_pt.y());
+  }
+
+  const frMIdx num_layers = zCoords_.size();
+  search.layers.resize(num_layers);
+  for (frMIdx z = 0; z < num_layers; ++z) {
+    CompactSearch::Layer& info = search.layers[z];
+    const frLayer* layer = getTech()->getLayer(getLayerNum(z));
+    info.line_start = line_start_.data() + line_base_[z];
+    info.is_horz = getZDir(z) == dbTechLayerDir::HORIZONTAL;
+    info.no_via2via = !getTech()->hasVia2ViaForbiddenLen(z, ndr_);
+    info.no_via_turn = !getTech()->hasViaForbiddenTurnLen(z, ndr_);
+    info.block_cost = router_cfg_->BLOCKCOST * layer->getMinWidth() * 20;
+    info.est_z = std::max({getZHeight(dst_idx1.z()) - getZHeight(z),
+                           getZHeight(z) - getZHeight(dst_idx2.z()),
+                           0});
+    const bool wide_ndr
+        = ndr_ != nullptr
+          && ndr_->getWidth(z) > static_cast<frCoord>(layer->getWidth());
+    info.ndr_half_width = wide_ndr ? ndr_->getWidth(z) / 2 : 0;
+  }
+
+  // Whether a place is forbidden depends only on its line on that layer.
+  search.forbidden_layer = -1;
+  if (dst_idx1.z() == dst_idx2.z()) {
+    const frMIdx z = dst_idx1.z();
+    const bool is_horz = getTech()->getLayer((z + 1) * 2)->isHorizontal();
+    const frMIdx lo = is_horz ? node_y_lo_ : node_x_lo_;
+    const frMIdx hi = is_horz ? node_y_hi_ : node_x_hi_;
+    search.forbidden_is_horz = is_horz;
+    search.forbidden_lines.assign(hi + 1, 0);
+    for (frMIdx line = lo; line <= hi; ++line) {
+      const FlexMazeIdx idx(
+          is_horz ? node_x_lo_ : line, is_horz ? line : node_y_lo_, z);
+      if (isForbiddenNearDst(idx, dst_idx1, dst_idx2)) {
+        search.forbidden_lines[line] = 1;
+        search.forbidden_layer = z;
+      }
+    }
+  }
+
+  const frCost guide_cost
+      = router_cfg_->GUIDECOST * (route_with_jumpers ? 10 : 1);
+  for (unsigned int i = 0; i < search.unit_cost.size(); ++i) {
+    search.unit_cost[i]
+        = 1 + ((i & 1) ? router_cfg_->GRIDCOST : 0) + ((i & 2) ? ggDRCCost_ : 0)
+          + ((i & 4) ? ggMarkerCost_ : 0) + ((i & 8) ? ggFixedShapeCost_ : 0)
+          + ((i & 16) ? guide_cost : 0);
+  }
+  const bool late = drWorker_->getDRIter() >= 3;
+  search.via2via_cost = 2 * (late ? ggMarkerCost_ : ggDRCCost_);
+  search.turn_cost = 2 * (late ? ggDRCCost_ : ggMarkerCost_);
+}
+
+template <bool kNdr>
+uint32_t FlexGridGraph::expandCompact(CompactWavefront& wavefront,
+                                      const CompactSearch& search,
+                                      const uint32_t slot)
+{
+  constexpr uint32_t kNone = CompactWavefront::kNone;
+  constexpr frCoord kMaxCoord = std::numeric_limits<frCoord>::max();
+  static_assert(WAVEFRONTBUFFERSIZE == 2);
+
+  const CompactWavefront::Entry& curr = wavefront.entry(slot);
+  Node* const nodes = nodes_.data();
+  const Node curr_node = nodes[curr.node];
+  unsigned int dirs = curr_node.adjEdgeMask;
+  const int last_dir = curr.buffer & 0b111;
+  if (last_dir != 0) {
+    dirs &= ~(1u << (6 - last_dir));  // not back
+  }
+  if (dirs == 0) {
+    return kNone;
+  }
+  // Every successor pushes the same direction out of the back trace buffer,
+  // to be stored in the parent. If another path got there first, none of
+  // them is of use.
+  const unsigned int tail_dir = curr.buffer >> DIRBITSIZE;
+  const frMIdx tail_node = tail_dir != 0 ? curr.parent : -1;
+  if (tail_node >= 0 && nodes[tail_node].prevDir != 0
+      && nodes[tail_node].prevDir != tail_dir) {
+    return kNone;
+  }
+  bool commit_tail = tail_node >= 0 && nodes[tail_node].prevDir == 0;
+
+  const frMIdx curr_x = curr.x;
+  const frMIdx curr_y = curr.y;
+  const frMIdx curr_z = curr.z;
+  const frCoord* const x_coords = xCoords_.data();
+  const frCoord* const y_coords = yCoords_.data();
+  const frCost* const est_x = search.est_x.data();
+  const frCost* const est_y = search.est_y.data();
+  const CompactSearch::Layer& layer = search.layers.data()[curr_z];
+  const bool last_is_planar = last_dir != 0
+                              && last_dir != static_cast<int>(frDirEnum::U)
+                              && last_dir != static_cast<int>(frDirEnum::D);
+  const bool last_is_x = last_dir == static_cast<int>(frDirEnum::W)
+                         || last_dir == static_cast<int>(frDirEnum::E);
+  const frBox3D* const src_taper
+      = kNdr && curr.taper != 0 ? search.taper_boxes[curr.taper - 1] : nullptr;
+  const auto use_ndr_costs = [&](frMIdx x, frMIdx y, frMIdx z) {
+    return kNdr && !(src_taper && src_taper->contains(x, y, z))
+           && !(dstTaperBox_ && dstTaperBox_->contains(x, y, z));
+  };
+  const bool use_ndr = use_ndr_costs(curr_x, curr_y, curr_z);
+  const auto get_index
+      = [this](const CompactSearch::Layer& on, frMIdx x, frMIdx y) {
+          return on.is_horz ? on.line_start[y - node_y_lo_] + (x - node_x_lo_)
+                            : on.line_start[x - node_x_lo_] + (y - node_y_lo_);
+        };
+  const auto planar_cost = [&](const Node from,
+                               const Node to,
+                               const bool forward,
+                               const bool is_x,
+                               const bool ndr,
+                               const frCoord length) {
+    const Node edge = forward ? from : to;
+    const bool grid = is_x ? edge.hasEdgeCostEast : edge.hasEdgeCostNorth;
+    const bool blocked = is_x ? edge.isBlockedEast : edge.isBlockedNorth;
+    bool shape = to.routeShapeCostPlanar;
+    bool fixed
+        = is_x ? to.fixedShapeCostPlanarHorz : to.fixedShapeCostPlanarVert;
+    if (kNdr && ndr) {
+      shape |= to.routeShapeCostPlanarNDR;
+      fixed |= is_x ? to.fixedShapeCostPlanarHorzNDR
+                    : to.fixedShapeCostPlanarVertNDR;
+    }
+    const unsigned int kind
+        = static_cast<unsigned int>(grid)
+          | static_cast<unsigned int>(shape) << 1
+          | static_cast<unsigned int>(to.markerCostPlanar) << 2
+          | static_cast<unsigned int>(fixed) << 3
+          | static_cast<unsigned int>(!nodeHasGuide(to)) << 4;
+    return length * search.unit_cost.data()[kind]
+           + (blocked ? layer.block_cost : 0);
+  };
+
+  // The highest-ranked successor so far; the others are queued.
+  uint32_t best = kNone;
+  uint64_t best_rank = 0;
+  for (; dirs != 0; dirs &= dirs - 1) {
+    const int bit = std::countr_zero(dirs);
+    const frDirEnum dir = static_cast<frDirEnum>(bit + 1);
+    const bool is_turn = last_dir != 0 && last_dir != bit + 1;
+    frMIdx x = curr_x;
+    frMIdx y = curr_y;
+    frMIdx z = curr_z;
+    frMIdx node_idx;
+    frCoord last_length;  // of the step's last edge
+    frCost path_cost = curr.path_cost + (is_turn ? 1 : 0);
+    frCost cost;
+    frCoord v_length_x;
+    frCoord v_length_y;
+    frCoord t_length;
+    bool prev_via_up;
+    if (dir == frDirEnum::U || dir == frDirEnum::D) {
+      const bool up = dir == frDirEnum::U;
+      z += up ? 1 : -1;
+      node_idx = get_index(search.layers.data()[z], x, y);
+      const Node node = nodes[node_idx];
+      if (node.isSrc || node.prevDir != 0) {
+        continue;
+      }
+      const Node edge = up ? curr_node : node;
+      const frCoord length = up ? zHeights_[z] - zHeights_[curr_z]
+                                : zHeights_[curr_z] - zHeights_[z];
+      last_length = length;
+      bool shape = edge.routeShapeCostVia;
+      bool fixed = edge.fixedShapeCostVia;
+      if (kNdr && use_ndr) {
+        shape |= edge.routeShapeCostViaNDR;
+        fixed |= edge.fixedShapeCostViaNDR;
+      }
+      const unsigned int kind
+          = static_cast<unsigned int>(edge.hasEdgeCostUp)
+            | static_cast<unsigned int>(shape) << 1
+            | static_cast<unsigned int>(edge.markerCostVia) << 2
+            | static_cast<unsigned int>(fixed) << 3
+            | static_cast<unsigned int>(!nodeHasGuide(node)) << 4;
+      path_cost += length * search.unit_cost.data()[kind];
+      if (edge.isBlockedUp) {
+        path_cost += layer.block_cost;
+      }
+      if (!layer.no_via2via) {
+        const bool prev_down = !curr.prev_via_up;
+        const auto forbidden = [&](const bool is_x) {
+          return getTech()->isVia2ViaForbiddenLen(
+              curr_z,
+              prev_down,
+              !up,
+              is_x,
+              is_x ? curr.v_length_x : curr.v_length_y,
+              ndr_);
+        };
+        bool is_forbidden;
+        if (curr.v_length_x == 0 && curr.v_length_y > 0) {
+          is_forbidden = forbidden(false);
+        } else if (curr.v_length_x > 0 && curr.v_length_y == 0) {
+          is_forbidden = forbidden(true);
+        } else if (getTech()->isVia2ViaPRL(
+                       curr_z, prev_down, !up, false, curr.v_length_y)
+                   || getTech()->isVia2ViaPRL(
+                       curr_z, prev_down, !up, true, curr.v_length_x)) {
+          is_forbidden = forbidden(false) || forbidden(true);
+        } else {
+          is_forbidden = forbidden(false) && forbidden(true);
+        }
+        if (is_forbidden) {
+          path_cost += search.via2via_cost * length;
+        }
+      }
+      if (is_turn && last_is_planar && !layer.no_via_turn
+          && getTech()->isViaForbiddenTurnLen(
+              curr_z, !up, last_is_x, curr.t_length, ndr_)) {
+        path_cost += search.turn_cost * length;
+      }
+      v_length_x = 0;
+      v_length_y = 0;
+      prev_via_up = !up;
+      t_length = kMaxCoord;
+      cost = path_cost + est_x[x] + est_y[y] + search.layers.data()[z].est_z
+             + (est_x[x] != 0 ? 1 : 0) + (est_y[y] != 0 ? 1 : 0);
+    } else {
+      const bool is_x = dir == frDirEnum::E || dir == frDirEnum::W;
+      const bool forward = dir == frDirEnum::E || dir == frDirEnum::N;
+      const frMIdx step = forward ? 1 : -1;
+      const frMIdx step_x = is_x ? step : 0;
+      const frMIdx step_y = is_x ? 0 : step;
+      // A neighbor along the layer's line is the adjacent index; one on
+      // another line is looked up, since lines are stored apart.
+      const bool on_line = is_x == layer.is_horz;
+      x += step_x;
+      y += step_y;
+      node_idx = on_line ? curr.node + step : get_index(layer, x, y);
+      Node node = nodes[node_idx];
+      const bool crosses = !isSearchStop(node);
+      if (!crosses && (node.isSrc || node.prevDir != 0)) {
+        continue;
+      }
+      // A step that crosses pass-through nodes leaves a source on the same
+      // track, so it gets the same check as a step from a non-source node.
+      if (kNdr && layer.ndr_half_width != 0 && (crosses || !curr_node.isSrc)) {
+        const frCoord half_width = layer.ndr_half_width;
+        if (is_x ? (y_coords[y] - half_width < dieBox_.yMin()
+                    || y_coords[y] + half_width > dieBox_.yMax())
+                 : (x_coords[x] - half_width < dieBox_.xMin()
+                    || x_coords[x] + half_width > dieBox_.xMax())) {
+          continue;
+        }
+      }
+      const frCoord first_length
+          = is_x ? std::abs(x_coords[x] - x_coords[curr_x])
+                 : std::abs(y_coords[y] - y_coords[curr_y]);
+      frCoord step_length = first_length;
+      last_length = first_length;
+      path_cost
+          += planar_cost(curr_node, node, forward, is_x, use_ndr, first_length);
+      if (crosses) {
+        // Cross pass-through nodes up to the next search stop, as if each
+        // edge were its own step.
+        do {
+          const Node prev = node;
+          const bool prev_use_ndr = kNdr && use_ndr_costs(x, y, curr_z);
+          const frCoord prev_coord = is_x ? x_coords[x] : y_coords[y];
+          x += step_x;
+          y += step_y;
+          last_length
+              = std::abs((is_x ? x_coords[x] : y_coords[y]) - prev_coord);
+          node_idx = on_line ? node_idx + step : get_index(layer, x, y);
+          node = nodes[node_idx];
+          path_cost += planar_cost(
+              prev, node, forward, is_x, prev_use_ndr, last_length);
+          step_length += last_length;
+        } while (!isSearchStop(node));
+        if (node.isSrc || node.prevDir != 0) {
+          continue;
+        }
+      }
+      if (is_turn && last_is_planar && !layer.no_via_turn
+          && getTech()->isViaForbiddenTurnLen(
+              curr_z,
+              !curr.prev_via_up,
+              last_is_x,
+              last_is_x ? curr.v_length_x : curr.v_length_y,
+              ndr_)) {
+        path_cost += search.turn_cost * first_length;
+      }
+      v_length_x = curr.v_length_x;
+      v_length_y = curr.v_length_y;
+      if (v_length_x != kMaxCoord && v_length_y != kMaxCoord) {
+        (is_x ? v_length_x : v_length_y) += step_length;
+      }
+      prev_via_up = curr.prev_via_up;
+      if (is_turn) {
+        t_length = step_length;
+      } else if (curr.t_length != kMaxCoord) {
+        t_length = curr.t_length + step_length;
+      } else {
+        t_length = kMaxCoord;
+      }
+      const frCost est_other = is_x ? est_y[y] : est_x[x];
+      cost = path_cost + est_x[x] + est_y[y] + layer.est_z
+             + (est_other != 0 ? 1 : 0) + (layer.est_z != 0 ? 1 : 0);
+    }
+    if (z == search.forbidden_layer
+        && search.forbidden_lines.data()[search.forbidden_is_horz ? y : x]) {
+      cost += search.via2via_cost * last_length;
+    }
+
+    if (commit_tail) {
+      nodes[tail_node].prevDir = tail_dir;
+      dirtyPrevDirs_.push_back(tail_node);
+      commit_tail = false;
+    }
+    const uint32_t next_slot = wavefront.allocate();
+    CompactWavefront::Entry& next = wavefront.entry(next_slot);
+    next.cost = cost;
+    next.dist = search.dist_x.data()[x] + search.dist_y.data()[y];
+    next.path_cost = path_cost;
+    next.v_length_x = v_length_x;
+    next.v_length_y = v_length_y;
+    next.t_length = t_length;
+    next.node = node_idx;
+    next.parent = curr.node;
+    next.x = x;
+    next.y = y;
+    next.z = z;
+    next.buffer = ((curr.buffer << DIRBITSIZE) | (bit + 1))
+                  & ((1u << WAVEFRONTBITSIZE) - 1);
+    next.prev_via_up = prev_via_up;
+    next.taper
+        = src_taper && src_taper->contains(x, y, z) ? curr.taper : uint8_t{0};
+    const uint64_t rank = CompactWavefront::getRank(next);
+    if (best == kNone) {
+      best = next_slot;
+      best_rank = rank;
+    } else if (rank < best_rank
+               || (rank == best_rank
+                   && wavefront.beforeOnTie(next, wavefront.entry(best)))) {
+      wavefront.push(best);
+      best = next_slot;
+      best_rank = rank;
+    } else {
+      wavefront.push(next_slot);
+    }
+  }
+  if (best != kNone && !wavefront.isNext(best, best_rank)) {
+    wavefront.push(best);
+    return kNone;
+  }
+  return best;
+}
+
+template <bool kNdr>
+std::optional<bool> FlexGridGraph::searchCompact(
+    const std::vector<FlexMazeIdx>& sources,
+    const std::map<FlexMazeIdx, frBox3D*>* taper_boxes,
+    const FlexMazeIdx& dst_idx1,
+    const FlexMazeIdx& dst_idx2,
+    const odb::Point& center_pt,
+    const bool route_with_jumpers,
+    FlexMazeIdx& found,
+    BackTraceBuffer& buffer)
+{
+  constexpr uint32_t kNone = CompactWavefront::kNone;
+  constexpr frCoord kMaxCoord = std::numeric_limits<frCoord>::max();
+  // One set of buffers per thread serves all workers.
+  static thread_local CompactWavefront wavefront;
+  static thread_local CompactSearch search;
+  initCompactSearch(search, dst_idx1, dst_idx2, center_pt, route_with_jumpers);
+
+  const auto get_est = [](const FlexMazeIdx& idx) {
+    return search.est_x[idx.x()] + search.est_y[idx.y()]
+           + search.layers[idx.z()].est_z;
+  };
+  frCost base = std::numeric_limits<frCost>::max();
+  for (const FlexMazeIdx& idx : sources) {
+    base = std::min(base, get_est(idx));
+  }
+  search.taper_boxes.clear();
+  const auto get_taper = [&](const FlexMazeIdx& idx) {
+    if (taper_boxes == nullptr) {
+      return size_t{0};
+    }
+    const auto it = taper_boxes->find(idx);
+    if (it == taper_boxes->end() || it->second == nullptr) {
+      return size_t{0};
+    }
+    auto& boxes = search.taper_boxes;
+    const auto box = std::ranges::find(boxes, it->second);
+    const size_t number = box - boxes.begin() + 1;
+    if (box == boxes.end()) {
+      boxes.push_back(it->second);
+    }
+    return number;
+  };
+  wavefront.start(base);
+  wavefront.reserve(sources.size());
+  for (const FlexMazeIdx& idx : sources) {
+    const size_t taper = get_taper(idx);
+    if (taper > std::numeric_limits<uint8_t>::max()) {
+      return std::nullopt;
+    }
+    const uint32_t slot = wavefront.allocate();
+    wavefront.entry(slot)
+        = {.cost = get_est(idx),
+           .dist = search.dist_x[idx.x()] + search.dist_y[idx.y()],
+           .path_cost = 0,
+           .v_length_x = kMaxCoord,
+           .v_length_y = kMaxCoord,
+           .t_length = kMaxCoord,
+           .node = getIdx(idx.x(), idx.y(), idx.z()),
+           .parent = -1,
+           .next = kNone,
+           .x = static_cast<uint16_t>(idx.x()),
+           .y = static_cast<uint16_t>(idx.y()),
+           .z = static_cast<uint8_t>(idx.z()),
+           .buffer = 0,
+           .prev_via_up = true,
+           .taper = static_cast<uint8_t>(taper)};
+    wavefront.push(slot);
+  }
+
+  const Node* const nodes = nodes_.data();
+  const auto is_done = [nodes](const CompactWavefront::Entry& entry) {
+    return nodes[entry.node].prevDir != 0;
+  };
+  // The nodes around an entry are read when it is expanded.
+  const auto prefetch = [&](const CompactWavefront::Entry& entry) {
+    const CompactSearch::Layer& layer = search.layers.data()[entry.z];
+    const frMIdx line
+        = layer.is_horz ? entry.y - node_y_lo_ : entry.x - node_x_lo_;
+    const frMIdx pos
+        = layer.is_horz ? entry.x - node_x_lo_ : entry.y - node_y_lo_;
+    const frMIdx last_line
+        = layer.is_horz ? node_y_hi_ - node_y_lo_ : node_x_hi_ - node_x_lo_;
+    if (line > 0) {
+      __builtin_prefetch(nodes + layer.line_start[line - 1] + pos);
+    }
+    if (line < last_line) {
+      __builtin_prefetch(nodes + layer.line_start[line + 1] + pos);
+    }
+    for (const int z : {entry.z - 1, entry.z + 1}) {
+      if (z >= 0 && z < search.layers.size()) {
+        const CompactSearch::Layer& other = search.layers.data()[z];
+        __builtin_prefetch(nodes
+                           + (other.is_horz
+                                  ? other.line_start[entry.y - node_y_lo_]
+                                        + entry.x - node_x_lo_
+                                  : other.line_start[entry.x - node_x_lo_]
+                                        + entry.y - node_y_lo_));
+      }
+    }
+  };
+
+  // The successor to process next when it bypasses the queue.
+  uint32_t slot = kNone;
+  while (true) {
+    if (slot == kNone) {
+      slot = wavefront.pop(is_done);
+      if (slot == kNone) {
+        return false;
+      }
+      const uint32_t following = wavefront.peek();
+      if (following != kNone) {
+        prefetch(wavefront.entry(following));
+      }
+    }
+    if (kNdr && wavefront.isAmbiguous()) {
+      return std::nullopt;
+    }
+    const Node node = nodes[wavefront.entry(slot).node];
+    if (node.prevDir != 0) {
+      wavefront.release(slot);
+      slot = kNone;
+      continue;
+    }
+    if (node.isDst) {
+      const CompactWavefront::Entry& entry = wavefront.entry(slot);
+      found.set(entry.x, entry.y, entry.z);
+      buffer = entry.buffer;
+      return true;
+    }
+    wavefront.reserve(6);
+    const uint32_t next = expandCompact<kNdr>(wavefront, search, slot);
+    wavefront.release(slot);
+    slot = next;
+  }
+}
+
 bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
                            drPin* nextPin,
                            std::vector<FlexMazeIdx>& path,
@@ -1062,6 +1579,121 @@ bool FlexGridGraph::search(std::vector<FlexMazeIdx>& connComps,
     std::ranges::sort(sources, std::less<>{});
     const auto dups = std::ranges::unique(sources);
     sources.erase(dups.begin(), dups.end());
+  }
+  if (!verify_plain_) {
+    // Self-check: run both searches and compare all they produce.
+    static std::atomic<long> count{0};
+    static std::atomic<long> ndr_count{0};
+    static std::atomic<long> found_count{0};
+    static std::atomic<long> src_taper_count{0};
+    static std::atomic<long> dst_taper_count{0};
+    static std::atomic<long> fallback_count{0};
+    struct Report
+    {
+      ~Report()
+      {
+        std::cerr << "SEARCH_CHECK same " << count << " with ndr " << ndr_count
+                  << " with path " << found_count << " source taper "
+                  << src_taper_count << " pin taper " << dst_taper_count
+                  << " fallback " << fallback_count << "\n";
+      }
+    };
+    static Report report;
+    const size_t dirty = dirtyPrevDirs_.size();
+    auto run = [&](bool plain) {
+      std::vector<FlexMazeIdx> cc = connComps;
+      std::vector<FlexMazeIdx> p = path;
+      FlexMazeIdx i1 = ccMazeIdx1;
+      FlexMazeIdx i2 = ccMazeIdx2;
+      verify_plain_ = plain ? 1 : 2;
+      const bool ok = search(
+          cc, nextPin, p, i1, i2, centerPt, mazeIdx2TaperBox, route_with_jumpers);
+      verify_plain_ = 0;
+      std::vector<std::pair<frMIdx, int>> dirs;
+      for (size_t i = dirty; i < dirtyPrevDirs_.size(); ++i) {
+        dirs.emplace_back(dirtyPrevDirs_[i], nodes_[dirtyPrevDirs_[i]].prevDir);
+        nodes_[dirtyPrevDirs_[i]].prevDir = 0;
+      }
+      dirtyPrevDirs_.resize(dirty);
+      return std::make_tuple(ok, cc, p, i1, i2, dirs);
+    };
+    const auto a = run(true);
+    const auto b = run(false);
+    if (a != b) {
+      std::cerr << "SEARCH_CHECK different " << std::get<0>(a) << " "
+                << std::get<0>(b) << " " << (std::get<2>(a) == std::get<2>(b))
+                << "\n";
+      std::abort();
+    }
+    ++count;
+    ndr_count += ndr_ != nullptr;
+    found_count += std::get<0>(a);
+    if (ndr_) {
+      bool src_taper = false;
+      for (const auto& idx : connComps) {
+        src_taper |= router_cfg_->AUTO_TAPER_NDR_NETS
+                     && mazeIdx2TaperBox.contains(idx);
+      }
+      src_taper_count += src_taper;
+      dst_taper_count += dstTaperBox_ != nullptr;
+    }
+    fallback_count += verify_fallback_;
+    verify_fallback_ = 0;
+    verify_plain_ = 2;
+    const bool ok = search(connComps,
+                           nextPin,
+                           path,
+                           ccMazeIdx1,
+                           ccMazeIdx2,
+                           centerPt,
+                           mazeIdx2TaperBox,
+                           route_with_jumpers);
+    verify_plain_ = 0;
+    return ok;
+  }
+  if (verify_plain_ != 1 && !debug_ && graphics_ == nullptr && wrong_way_watermark_multiplier_ == 1.0f
+      && drWorker_->getDRIter() < debugMazeIter
+      && xDim <= std::numeric_limits<uint16_t>::max()
+      && yDim <= std::numeric_limits<uint16_t>::max()
+      && zDim <= std::numeric_limits<uint8_t>::max()) {
+    const auto* taper_boxes = ndr_ && router_cfg_->AUTO_TAPER_NDR_NETS
+                                  ? &mazeIdx2TaperBox
+                                  : nullptr;
+    const size_t num_dirty = dirtyPrevDirs_.size();
+    FlexMazeIdx found;
+    BackTraceBuffer buffer = 0;
+    const std::optional<bool> has_path
+        = ndr_ ? searchCompact<true>(sources,
+                                     taper_boxes,
+                                     dstMazeIdx1,
+                                     dstMazeIdx2,
+                                     centerPt,
+                                     route_with_jumpers,
+                                     found,
+                                     buffer)
+               : searchCompact<false>(sources,
+                                      taper_boxes,
+                                      dstMazeIdx1,
+                                      dstMazeIdx2,
+                                      centerPt,
+                                      route_with_jumpers,
+                                      found,
+                                      buffer);
+    if (has_path) {
+      if (*has_path) {
+        const FlexWavefrontGrid last(
+            found.x(), found.y(), found.z(), 0, 0, false, 0, 0, 0, 0, buffer);
+        traceBackPath(last, path, connComps, ccMazeIdx1, ccMazeIdx2);
+      }
+      return *has_path;
+    }
+    // The order of the search depends on the layout of the plain queue. Undo
+    // and start again with that one.
+    for (size_t i = num_dirty; i < dirtyPrevDirs_.size(); ++i) {
+      nodes_[dirtyPrevDirs_[i]].prevDir = 0;
+    }
+    dirtyPrevDirs_.resize(num_dirty);
+    verify_fallback_ = 1;
   }
   odb::Point currPt;
   for (const auto& idx : sources) {
