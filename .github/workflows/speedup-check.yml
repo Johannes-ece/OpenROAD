@@ -1,0 +1,72 @@
+# Checks that the speed-up patches leave results unchanged: builds the
+# release's tools and the patched ones with the LibreLane 3.1.0.dev4 recipe,
+# then compares module test outputs and OpenSTA's regression suite.
+name: Speed-up identity check
+
+on:
+  push:
+    branches:
+      - claude/gallant-euler-wdi9m1
+    paths:
+      - ".github/workflows/speedup-check.yml"
+      - ".github/speedup/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The recipe (flake) and the release it builds on.
+  RECIPE: "github:Johannes-ece/librelane/81bcde858daaaebc2cef70c95d480a09ed156311?dir=contrib/opensta-crpr-speedup"
+  RELEASE: "github:librelane/librelane/3.1.0.dev4"
+  OPENSTA_REV: "5676301efcd211fa2b4f783cba2daff06cac7aa6"
+
+jobs:
+  identity:
+    if: github.repository_owner == 'Johannes-ece'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://nix-cache.fossi-foundation.org
+            extra-trusted-public-keys = nix-cache.fossi-foundation.org:3+K59iFwXqKsL7BNu6Guy0v+uTlwsxYQxjspXzqLYQs=
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build release and patched tools
+        run: |
+          nix build "$RELEASE#openroad" -o base-openroad
+          nix build "$RELEASE#opensta" -o base-opensta
+          nix build -L "$RECIPE#opensta" -o new-opensta
+          nix build -L "$RECIPE#openroad" -o new-openroad
+          ./base-openroad/bin/openroad -version
+          ./new-openroad/bin/openroad -version
+
+      - name: Install tclsh
+        run: sudo apt-get install -y tcl
+
+      - name: OpenSTA regression, release vs patched
+        run: |
+          git clone -q https://github.com/Johannes-ece/OpenSTA.git opensta-src
+          git -C opensta-src checkout -q "$OPENSTA_REV"
+          for v in base new; do
+            cp -r opensta-src "sta-$v"
+            mkdir -p "sta-$v/build"
+            ln -s "$PWD/$v-opensta/bin/sta" "sta-$v/build/sta"
+            (cd "sta-$v/test" && tclsh ./regression all | tail -3)
+          done
+          diff -r sta-base/test/results sta-new/test/results
+
+      - name: Module tests, release vs patched
+        run: |
+          status=0
+          for mod in drt grt dbSta rsz gpl cts; do
+            .github/speedup/compare_tests.sh "$mod" \
+              "$PWD/base-openroad/bin/openroad" "$PWD/new-openroad/bin/openroad" \
+              "$RUNNER_TEMP/cmp/$mod" | tee "$RUNNER_TEMP/$mod.txt" || status=1
+          done
+          grep -h -E "same, .* different" "$RUNNER_TEMP"/*.txt
+          exit $status
