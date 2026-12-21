@@ -7,6 +7,8 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -169,22 +171,13 @@ void FastRouteCore::clear()
   h_edges_3D_.resize(boost::extents[0][0][0]);
   v_edges_3D_.resize(boost::extents[0][0][0]);
 
-  parent_x1_.resize(boost::extents[0][0]);
-  parent_y1_.resize(boost::extents[0][0]);
-  parent_x3_.resize(boost::extents[0][0]);
-  parent_y3_.resize(boost::extents[0][0]);
-
   xcor_.clear();
   ycor_.clear();
   dcor_.clear();
 
-  hv_.resize(boost::extents[0][0]);
-  hyper_v_.resize(boost::extents[0][0]);
-  hyper_h_.resize(boost::extents[0][0]);
   corr_edge_.resize(boost::extents[0][0]);
 
-  in_region_.resize(boost::extents[0][0]);
-  pop_heap2_2D_.clear();
+  maze_2d_scratch_ = Maze2DScratch();
 
   v_capacity_3D_.clear();
   h_capacity_3D_.clear();
@@ -341,12 +334,7 @@ void FastRouteCore::setGridsAndLayers(int x, int y, int nLayers)
     last_row_h_capacity_3D_[i] = 0;
   }
 
-  hv_.resize(boost::extents[y_range_][x_range_]);
-  hyper_v_.resize(boost::extents[y_range_][x_range_]);
-  hyper_h_.resize(boost::extents[y_range_][x_range_]);
   corr_edge_.resize(boost::extents[y_range_][x_range_]);
-
-  in_region_.resize(boost::extents[y_range_][x_range_]);
 
   cost_hvh_.resize(x_range_);  // Horizontal first Z
   cost_vhv_.resize(y_range_);  // Vertical first Z
@@ -358,18 +346,6 @@ void FastRouteCore::setGridsAndLayers(int x, int y, int nLayers)
   cost_hvh_test_.resize(x_range_);  // Horizontal first Z
   cost_v_test_.resize(x_range_);    // Vertical segment cost
   cost_tb_test_.resize(x_range_);   // Top and bottom boundary cost
-
-  // maze2D variables
-  int64 total_size = static_cast<int64>(y_grid_) * x_range_;
-  pop_heap2_2D_.resize(total_size, false);
-
-  // The heaps hold the search frontier only: setupHeap() clears them and
-  // they grow as the maze needs, rather than to a GCell each up front.
-  src_heap_2D_.clear();
-  dest_heap_2D_.clear();
-
-  d1_2D_.resize(boost::extents[y_range_][x_range_]);
-  d2_2D_.resize(boost::extents[y_range_][x_range_]);
 
   // maze3D variables (scratch buffers are sized per-edge to the local routing
   // region inside mazeRouteMSMDOrder3D).
@@ -1329,11 +1305,6 @@ bool FastRouteCore::hasAvailableResources(int x1,
 void FastRouteCore::initAuxVar()
 {
   tree_order_cong_.clear();
-
-  parent_x1_.resize(boost::extents[y_grid_][x_grid_]);
-  parent_y1_.resize(boost::extents[y_grid_][x_grid_]);
-  parent_x3_.resize(boost::extents[y_grid_][x_grid_]);
-  parent_y3_.resize(boost::extents[y_grid_][x_grid_]);
 }
 
 std::vector<int> FastRouteCore::getMazeRouteNetOrder(const bool ordering,
@@ -2324,6 +2295,121 @@ void FastRouteCore::getCapacityReductionData(
   }
 }
 
+// DEBUG ONLY: state save/load at the start of the overflow iterations
+struct AgFile
+{
+  FILE* f;
+  bool w;
+  template <typename T>
+  void pod(T& v)
+  {
+    size_t n = w ? fwrite(&v, sizeof(T), 1, f) : fread(&v, sizeof(T), 1, f);
+    if (n != 1) {
+      abort();
+    }
+  }
+  template <typename T>
+  void vec(std::vector<T>& v)
+  {
+    size_t n = v.size();
+    pod(n);
+    if (!w) {
+      v.resize(n);
+    }
+    if (n
+        && n
+               != (w ? fwrite(v.data(), sizeof(T), n, f)
+                     : fread(v.data(), sizeof(T), n, f))) {
+      abort();
+    }
+  }
+};
+
+void FastRouteCore::agState(const char* path,
+                            bool write,
+                            std::vector<double>& locals)
+{
+  AgFile a{fopen(path, write ? "wb" : "rb"), write};
+  a.vec(locals);
+  int xg = x_grid_, yg = y_grid_, nl = num_layers_;
+  a.pod(xg);
+  a.pod(yg);
+  a.pod(nl);
+  if (!write) {
+    setGridsAndLayers(xg, yg, nl);
+    graph2d_.init(xg, yg, nl, logger_);
+    graph2d_.initCap3D();
+  }
+  a.pod(h_capacity_);
+  a.pod(v_capacity_);
+  a.pod(ahth_);
+  a.pod(max_degree_);
+  a.pod(tile_size_);
+  a.pod(x_corner_);
+  a.pod(y_corner_);
+  a.pod(total_overflow_);
+  a.pod(overflow_iterations_);
+  a.pod(critical_nets_percentage_);
+  a.vec(net_ids_);
+  int nn = nets_.size();
+  a.pod(nn);
+  nets_.resize(nn);
+  sttrees_.resize(nn);
+  for (int i = 0; i < nn; i++) {
+    if (!write) {
+      nets_[i] = new FrNet;
+    }
+    FrNet* n = nets_[i];
+    if (write && n == nullptr) {
+      n = new FrNet;
+      n->edge_cost_ = 1;
+      n->min_layer_ = n->max_layer_ = 0;
+      n->slack_ = 0;
+      n->is_critical_ = false;
+    }
+    a.vec(n->pin_x_);
+    a.vec(n->pin_y_);
+    a.vec(n->pin_l_);
+    a.pod(n->edge_cost_);
+    a.pod(n->min_layer_);
+    a.pod(n->max_layer_);
+    a.pod(n->slack_);
+    a.pod(n->is_critical_);
+    a.pod(n->is_soft_ndr_);
+    std::vector<int8_t> pl;
+    if (write && n->edge_cost_per_layer_) {
+      pl = *n->edge_cost_per_layer_;
+    }
+    a.vec(pl);
+    if (!write) {
+      n->db_net_ = reinterpret_cast<odb::dbNet*>(static_cast<size_t>(i + 1));
+      if (!pl.empty()) {
+        n->edge_cost_per_layer_ = std::make_unique<std::vector<int8_t>>(pl);
+      }
+    }
+    StTree& t = sttrees_[i];
+    a.pod(t.num_terminals);
+    a.vec(t.nodes);
+    int ne = t.edges.size();
+    a.pod(ne);
+    t.edges.resize(ne);
+    for (TreeEdge& e : t.edges) {
+      a.pod(e.assigned);
+      a.pod(e.len);
+      a.pod(e.n1);
+      a.pod(e.n1a);
+      a.pod(e.n2);
+      a.pod(e.n2a);
+      a.pod(e.route.type);
+      a.pod(e.route.routelen);
+      a.pod(e.route.last_routelen);
+      a.vec(e.route.grids);
+    }
+  }
+  graph2d_.agState(a, nets_);
+  fclose(a.f);
+}
+
 NetRouteMap FastRouteCore::run()
 {
   if (netCount() == 0) {
@@ -2547,6 +2633,10 @@ NetRouteMap FastRouteCore::run()
     }
   }
 
+  if (getenv("AG_DUMP") && total_overflow_ > 0) {
+    std::vector<double> locals{(double) maxOverflow, (double) past_cong, (double) VIA, (double) THRESH_M, (double) CSTEP1, logistic_coef};
+    agState(getenv("AG_DUMP"), true, locals);
+  }
   SaveLastRouteLen();
 
   const int max_overflow_increases = 25;

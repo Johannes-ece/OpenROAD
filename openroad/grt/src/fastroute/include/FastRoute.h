@@ -313,6 +313,163 @@ struct Maze3DViaCosts
   double default_wire_res = 0.0;
 };
 
+// Binary min-heap of the 2D maze routing. The order in which it returns equal
+// keys depends on how it sifts and is part of the routing result: it returns
+// the entries in the same order as the textbook heap that replaces the root by
+// the last entry and sifts it down.
+class MinHeap2D
+{
+ public:
+  // The heap can hold the cells [0, num_cells).
+  void resize(size_t num_cells) { pos_.assign(num_cells, -1); }
+
+  void clear() { entries_.clear(); }
+
+  int topIdx() const { return entries_.front().idx; }
+
+  // Adds an entry at the minimum key before any call to insert(). Seeds need
+  // no sifting and are never decreased, so a cell can be seeded repeatedly.
+  void pushSeed(int idx) { entries_.push_back({0.0, idx}); }
+
+  void insert(int idx, double key)
+  {
+    entries_.push_back({key, idx});
+    siftUp(static_cast<int>(entries_.size()) - 1, {key, idx});
+  }
+
+  void decreaseKey(int idx, double key) { siftUp(pos_[idx], {key, idx}); }
+
+  // Moves the hole left by the root down to a leaf along the smallest
+  // children, then the last entry from there up to its place. That is the
+  // place where sifting it down from the root would have stopped, found with
+  // about half of the comparisons since a last entry seldom moves up far.
+  void removeMin()
+  {
+    const Entry last = entries_.back();
+    entries_.pop_back();
+    const int size = entries_.size();
+    if (size == 0) {
+      return;
+    }
+    Entry* const entries = entries_.data();
+    int* const pos = pos_.data();
+    int hole = 0;
+    int child = 1;
+    while (child + 1 < size) {
+      child += entries[child + 1].key < entries[child].key;
+      entries[hole] = entries[child];
+      pos[entries[hole].idx] = hole;
+      hole = child;
+      child = 2 * hole + 1;
+    }
+    if (child < size) {
+      entries[hole] = entries[child];
+      pos[entries[hole].idx] = hole;
+      hole = child;
+    }
+    while (hole > 0) {
+      const int parent = (hole - 1) / 2;
+      if (entries[parent].key < last.key) {
+        break;
+      }
+      entries[hole] = entries[parent];
+      pos[entries[hole].idx] = hole;
+      hole = parent;
+    }
+    entries[hole] = last;
+    pos[last.idx] = hole;
+  }
+
+ private:
+  struct Entry
+  {
+    double key;
+    int idx;
+  };
+
+  void siftUp(int hole, const Entry entry)
+  {
+    Entry* const entries = entries_.data();
+    int* const pos = pos_.data();
+    while (hole > 0) {
+      const int parent = (hole - 1) / 2;
+      if (entries[parent].key <= entry.key) {
+        break;
+      }
+      entries[hole] = entries[parent];
+      pos[entries[hole].idx] = hole;
+      hole = parent;
+    }
+    entries[hole] = entry;
+    pos[entry.idx] = hole;
+  }
+
+  std::vector<Entry> entries_;
+  std::vector<int> pos_;  // position in the heap of each cell in it
+};
+
+// State of the 2D maze routing: one cell per GCell, with a border of one cell
+// around the grid that lets the search step outside of it harmlessly.
+struct Maze2DScratch
+{
+  // Direction of the parent of a cell in the search
+  static constexpr uint8_t kFromLeft = 0;
+  static constexpr uint8_t kFromRight = 1;
+  static constexpr uint8_t kFromBottom = 2;
+  static constexpr uint8_t kFromTop = 3;
+  static constexpr uint8_t kFromMask = 3;
+  static constexpr uint8_t kVertical = 2;  // set when from bottom or top
+  static constexpr uint8_t kHyperH = 4;
+  static constexpr uint8_t kHyperV = 8;
+  static constexpr uint8_t kDest = 16;
+
+  // The cost of the edges is kept with the cells, and computed by tiles
+  static constexpr int kTileShift = 4;
+
+  struct Cell
+  {
+    double dist = 0;    // distance from the sources, or `unreached`
+    double cost_h = 0;  // cost of the edge to the next cell in x
+    double cost_v = 0;  // cost of the edge to the next cell in y
+    int16_t x = 0;
+    int16_t y = 0;
+    uint8_t flags = 0;
+  };
+
+  void resize(int x_grid, int y_grid, double unreached);
+  int index(int x, int y) const { return (y + 1) * stride + x + 1; }
+  void invalidateCosts()
+  {
+    std::fill(tile_loaded.begin(), tile_loaded.end(), uint8_t{0});
+  }
+  void addSource(int idx)
+  {
+    cells[idx].dist = 0;
+    touched.push_back(idx);
+    heap.pushSeed(idx);
+  }
+  void addDest(int idx)
+  {
+    cells[idx].flags |= kDest;
+    touched.push_back(idx);
+  }
+  // Sets the distance of the cells around the region
+  void fence(int x1, int x2, int y1, int y2, double dist);
+  // Returns the cells reached by a search to the unreached state
+  void reset();
+
+  std::vector<Cell> cells;
+  std::vector<uint8_t> tile_loaded;
+  std::vector<int> touched;  // cells to reset, possibly repeated
+  MinHeap2D heap;
+  double unreached = 0;
+  int x_grid = 0;
+  int y_grid = 0;
+  int stride = 0;
+  int tiles_x = 0;
+  bool searching = false;
+};
+
 // Reusable scratch buffers for 3D maze routing, sized to the active edge's
 // local routing region [region_x1, region_x2] x [region_y1, region_y2].
 struct Maze3DScratch
@@ -470,6 +627,7 @@ class FastRouteCore
                               int& adjustment);
   void initBlockedIntervals(std::vector<int>& track_space);
   void initAuxVar();
+  void agState(const char* path, bool write, std::vector<double>& locals);
   NetRouteMap run();
   int totalOverflow() const { return total_overflow_; }
   // Recomputes totalOverflow() from the edge usage, also from demand added
@@ -799,16 +957,31 @@ class FastRouteCore
                    std::vector<std::pair<int16_t, int16_t>>& blocked_positions,
                    std::vector<GPoint3D>& new_route);
   void convertToMazerouteNet(int netID);
-  void setupHeap(int netID,
-                 int edgeID,
-                 std::vector<double*>& src_heap,
-                 std::vector<double*>& dest_heap,
-                 multi_array<double, 2>& d1,
-                 multi_array<double, 2>& d2,
-                 int regionX1,
-                 int regionX2,
-                 int regionY1,
-                 int regionY2);
+  void setupMaze2D(int netID,
+                   int edgeID,
+                   int regionX1,
+                   int regionX2,
+                   int regionY1,
+                   int regionY2);
+  void updateMaze2DCostH(int x, int y, int L, const CostParams& cost_params);
+  void updateMaze2DCostV(int x, int y, int L, const CostParams& cost_params);
+  void updateMaze2DCosts(const std::vector<GPoint3D>& grids,
+                         int L,
+                         const CostParams& cost_params);
+  void loadMaze2DCosts(int regionX1,
+                       int regionX2,
+                       int regionY1,
+                       int regionY2,
+                       int L,
+                       const CostParams& cost_params);
+  template <typename CostH, typename CostV>
+  int searchMaze2D(int regionX1,
+                   int regionX2,
+                   int regionY1,
+                   int regionY2,
+                   int via,
+                   CostH cost_h,
+                   CostV cost_v);
   int copyGrids(const std::vector<TreeNode>& treenodes,
                 int n1,
                 int n2,
@@ -1277,14 +1450,6 @@ class FastRouteCore
   OverflowAccumulator h_overflow_3d_;
   OverflowAccumulator v_overflow_3d_;
   multi_array<int, 2> corr_edge_;
-  multi_array<int16_t, 2> parent_x1_;
-  multi_array<int16_t, 2> parent_y1_;
-  multi_array<int16_t, 2> parent_x3_;
-  multi_array<int16_t, 2> parent_y3_;
-  multi_array<bool, 2> hv_;
-  multi_array<bool, 2> hyper_v_;
-  multi_array<bool, 2> hyper_h_;
-  multi_array<bool, 2> in_region_;
 
   std::vector<StTree> sttrees_;  // the Steiner trees
   std::vector<StTree> sttrees_bk_;
@@ -1304,11 +1469,7 @@ class FastRouteCore
   std::vector<int> net_ids_;
 
   // Maze 2D variables
-  std::vector<bool> pop_heap2_2D_;
-  std::vector<double*> src_heap_2D_;
-  std::vector<double*> dest_heap_2D_;
-  multi_array<double, 2> d1_2D_;
-  multi_array<double, 2> d2_2D_;
+  Maze2DScratch maze_2d_scratch_;
   std::vector<bool> visited_2D_;
   std::vector<int> queue_2D_;
 

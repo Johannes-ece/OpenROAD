@@ -196,6 +196,62 @@ class Graph2D
   int getEdgeNDRDeficit(int x, int y, EdgeDirection direction) const;
   int getTotalNDRDeficit() const { return ndr_deficit_total_; }
 
+  // DEBUG ONLY
+  template <typename A>
+  void agState(A& a, std::vector<FrNet*>& nets)
+  {
+    std::vector<Edge> h(h_edges_.data(), h_edges_.data() + h_edges_.num_elements());
+    std::vector<Edge> v(v_edges_.data(), v_edges_.data() + v_edges_.num_elements());
+    a.vec(h);
+    a.vec(v);
+    std::vector<uint16_t> h3(h_cap_3D_.data(), h_cap_3D_.data() + h_cap_3D_.num_elements());
+    std::vector<uint16_t> v3(v_cap_3D_.data(), v_cap_3D_.data() + v_cap_3D_.num_elements());
+    a.vec(h3);
+    a.vec(v3);
+    if (!a.w) {
+      std::copy(h.begin(), h.end(), h_edges_.data());
+      std::copy(v.begin(), v.end(), v_edges_.data());
+      std::copy(h3.begin(), h3.end(), h_cap_3D_.data());
+      std::copy(v3.begin(), v3.end(), v_cap_3D_.data());
+    }
+    a.pod(ndr_deficit_total_);
+    std::vector<std::pair<int, int>> uh(h_used_ggrid_.begin(), h_used_ggrid_.end());
+    std::vector<std::pair<int, int>> uv(v_used_ggrid_.begin(), v_used_ggrid_.end());
+    a.vec(uh);
+    a.vec(uv);
+    h_used_ggrid_ = {uh.begin(), uh.end()};
+    v_used_ggrid_ = {uv.begin(), uv.end()};
+    a.vec(h_dirty_used_grids_);
+    a.vec(v_dirty_used_grids_);
+    a.vec(h_dirty_est_edges_);
+    a.vec(v_dirty_est_edges_);
+    a.vec(h_dirty_history_edges_);
+    a.vec(v_dirty_history_edges_);
+    a.vec(h_overflow_edges_);
+    a.vec(v_overflow_edges_);
+    std::vector<std::pair<int64_t, int>> debit(ndr_debit_.begin(), ndr_debit_.end());
+    a.vec(debit);
+    struct Rec { int64_t key; int net; NDRUsage u; };
+    std::vector<Rec> recs;
+    std::unordered_map<FrNet*, int> ids;
+    for (size_t i = 0; i < nets.size(); i++) {
+      ids[nets[i]] = i;
+    }
+    for (auto& [k, m] : ndr_nets_) {
+      for (auto& [n, u] : m) {
+        recs.push_back({k, ids[n], u});
+      }
+    }
+    a.vec(recs);
+    if (!a.w) {
+      for (auto& [k, d] : debit) {
+        ndr_debit_[k] = d;
+      }
+      for (auto& r : recs) {
+        ndr_nets_[r.key].emplace(nets[r.net], r.u);
+      }
+    }
+  }
  private:
   friend class Graph2DTestPeer;
   friend class OverflowTestPeer;

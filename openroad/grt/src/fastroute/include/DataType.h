@@ -92,7 +92,7 @@ struct FrNet  // A Net is a set of connected MazePoints
   int getNetLength() { return net_length_; }
   void setNetLength(int net_length) { net_length_ = net_length; }
 
- private:
+ public:
   odb::dbNet* db_net_;
   std::vector<int> pin_x_;  // x coordinates of pins
   std::vector<int> pin_y_;  // y coordinates of pins
