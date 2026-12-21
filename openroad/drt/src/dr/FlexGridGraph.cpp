@@ -246,6 +246,8 @@ void FlexGridGraph::initNodes(const frDesign* design,
 
   nodes_.clear();
   nodes_.resize(capacity, Node());
+  costs_.clear();
+  costs_.resize(capacity, NodeCosts());
   dirtyPrevDirs_.clear();
   dirtySrcs_.clear();
   dirtyDsts_.clear();

@@ -34,6 +34,168 @@
 #include "odb/dbTypes.h"
 #include "utl/Logger.h"
 
+#include <bitset>
+#include <queue>
+namespace drt::upstream {
+class FlexWavefrontGrid
+{
+ public:
+  FlexWavefrontGrid(int xIn,
+                    int yIn,
+                    int zIn,
+                    frCoord vLengthXIn,
+                    frCoord vLengthYIn,
+                    bool prevViaUpIn,
+                    frCoord tLengthIn,
+                    frCoord distIn,
+                    frCost pathCostIn,
+                    frCost costIn,
+                    const std::bitset<WAVEFRONTBITSIZE>& backTraceBufferIn = {})
+      : xIdx_(xIn),
+        yIdx_(yIn),
+        zIdx_(zIn),
+        pathCost_(pathCostIn),
+        cost_(costIn),
+        vLengthX_(vLengthXIn),
+        vLengthY_(vLengthYIn),
+        dist_(distIn),
+        prevViaUp_(prevViaUpIn),
+        tLength_(tLengthIn),
+        backTraceBuffer_(backTraceBufferIn)
+  {
+  }
+  bool operator<(const FlexWavefrontGrid& b) const
+  {
+    if (cost_ != b.cost_) {
+      return cost_ > b.cost_;  // prefer smaller cost
+    }
+    if (dist_ != b.dist_) {
+      return dist_ > b.dist_;  // prefer routing close to pin gravity center
+                               // (centerPt)
+    }
+    if (zIdx_ != b.zIdx_) {
+      return zIdx_ < b.zIdx_;  // prefer upper layer
+    }
+    if (pathCost_ != b.pathCost_) {
+      return pathCost_ < b.pathCost_;  // prefer larger pathcost, DFS-style
+    }
+    if (xIdx_ != b.xIdx_) {
+      return xIdx_ > b.xIdx_;  // prefer smaller x for stable tie-breaking
+    }
+    if (yIdx_ != b.yIdx_) {
+      return yIdx_ > b.yIdx_;  // prefer smaller y for stable tie-breaking
+    }
+    if (getLastDir() != b.getLastDir()) {
+      return getLastDir() > b.getLastDir();
+    }
+    if (prevViaUp_ != b.prevViaUp_) {
+      return prevViaUp_ > b.prevViaUp_;
+    }
+    if (tLength_ != b.tLength_) {
+      return tLength_ > b.tLength_;
+    }
+    if (vLengthX_ != b.vLengthX_) {
+      return vLengthX_ > b.vLengthX_;
+    }
+    if (vLengthY_ != b.vLengthY_) {
+      return vLengthY_ > b.vLengthY_;
+    }
+    return backTraceBuffer_.to_ulong() > b.backTraceBuffer_.to_ulong();
+  }
+  // getters
+  frMIdx x() const { return xIdx_; }
+  frMIdx y() const { return yIdx_; }
+  frMIdx z() const { return zIdx_; }
+  frCost getPathCost() const { return pathCost_; }
+  frCost getCost() const { return cost_; }
+  const std::bitset<WAVEFRONTBITSIZE>& getBackTraceBuffer() const
+  {
+    return backTraceBuffer_;
+  }
+  frCoord getLength() const { return vLengthX_; }
+  void getVLength(frCoord& vLengthXIn, frCoord& vLengthYIn) const
+  {
+    vLengthXIn = vLengthX_;
+    vLengthYIn = vLengthY_;
+  }
+  bool isPrevViaUp() const { return prevViaUp_; }
+  frCoord getTLength() const { return tLength_; }
+  frUInt4 getId() const { return id_; }
+  frUInt4 getParentId() const { return parent_id_; }
+  // setters
+
+  void resetLength()
+  {
+    vLengthX_ = 0;
+    vLengthY_ = 0;
+  }
+  void setPrevViaUp(bool in) { prevViaUp_ = in; }
+  frDirEnum getLastDir() const
+  {
+    auto currDirVal = backTraceBuffer_.to_ulong() & 0b111u;
+    return static_cast<frDirEnum>(currDirVal);
+  }
+  bool isBufferFull() const
+  {
+    std::bitset<WAVEFRONTBITSIZE> mask = WAVEFRONTBUFFERHIGHMASK;
+    return (mask & backTraceBuffer_).any();
+  }
+  frDirEnum shiftAddBuffer(const frDirEnum& dir)
+  {
+    auto retBS = static_cast<frDirEnum>(
+        (backTraceBuffer_ >> (WAVEFRONTBITSIZE - DIRBITSIZE)).to_ulong());
+    backTraceBuffer_ <<= DIRBITSIZE;
+    std::bitset<WAVEFRONTBITSIZE> newBS = (unsigned) dir;
+    backTraceBuffer_ |= newBS;
+    return retBS;
+  }
+  void setSrcTaperBox(const frBox3D* b) { srcTaperBox_ = b; }
+  const frBox3D* getSrcTaperBox() const { return srcTaperBox_; }
+  void setId(const frUInt4 in) { id_ = in; }
+  void setParentId(const frUInt4 in) { parent_id_ = in; }
+
+ private:
+  frMIdx xIdx_, yIdx_, zIdx_;
+  frCost pathCost_;  // path cost
+  frCost cost_;      // path + est cost
+  frCoord vLengthX_;
+  frCoord vLengthY_;
+  frCoord dist_;  // to maze center
+  bool prevViaUp_;
+  frCoord tLength_;  // length since last turn
+  std::bitset<WAVEFRONTBITSIZE> backTraceBuffer_;
+  const frBox3D* srcTaperBox_ = nullptr;
+  frUInt4 id_{0};
+  frUInt4 parent_id_{0};
+};
+
+class myPriorityQueue : public std::priority_queue<FlexWavefrontGrid>
+{
+ public:
+  void cleanup() { this->c.clear(); }
+  void fit()
+  {
+    this->c.clear();
+    this->c.shrink_to_fit();
+  }
+};
+
+class FlexWavefront
+{
+ public:
+  bool empty() const { return wavefrontPQ_.empty(); }
+  const FlexWavefrontGrid& top() const { return wavefrontPQ_.top(); }
+  void pop() { wavefrontPQ_.pop(); }
+  void push(const FlexWavefrontGrid& in) { wavefrontPQ_.push(in); }
+  unsigned int size() const { return wavefrontPQ_.size(); }
+  void cleanup() { wavefrontPQ_.cleanup(); }
+  void fit() { wavefrontPQ_.fit(); }
+
+ private:
+  myPriorityQueue wavefrontPQ_;
+};
+}  // namespace drt::upstream
+
 namespace drt {
 
 using frLayerCoordTrackPatternMap = boost::container::
@@ -85,9 +247,9 @@ class FlexGridGraph
   // unsafe access, no check
   bool isSVia(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasSpecialVia;
+    return costs_[getIdx(x, y, z)].hasSpecialVia;
   }
-  bool isSVia(frMIdx idx) const { return nodes_[idx].hasSpecialVia; }
+  bool isSVia(frMIdx idx) const { return costs_[idx].hasSpecialVia; }
   // True when a via edge leaves the node upward: via costs are read only at
   // such nodes.
   bool hasUpEdge(frMIdx idx) const
@@ -97,33 +259,33 @@ class FlexGridGraph
   // unsafe access, no check
   bool hasGridCostE(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasGridCostEast;
+    return costs_[getIdx(x, y, z)].hasGridCostEast;
   }
   // unsafe access, no check
   bool hasGridCostN(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasGridCostNorth;
+    return costs_[getIdx(x, y, z)].hasGridCostNorth;
   }
   // unsafe access, no check
   bool hasGridCostU(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasGridCostUp;
+    return costs_[getIdx(x, y, z)].hasGridCostUp;
   }
 
   // unsafe access, no check
   bool hasApCostE(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasApCostEast;
+    return costs_[getIdx(x, y, z)].hasApCostEast;
   }
   // unsafe access, no check
   bool hasApCostN(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasApCostNorth;
+    return costs_[getIdx(x, y, z)].hasApCostNorth;
   }
   // unsafe access, no check
   bool hasApCostU(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return nodes_[getIdx(x, y, z)].hasApCostUp;
+    return costs_[getIdx(x, y, z)].hasApCostUp;
   }
 
   void getBBox(odb::Rect& in) const
@@ -301,7 +463,7 @@ class FlexGridGraph
     frUInt4 sol = 0;
     if (dir != frDirEnum::D && dir != frDirEnum::U) {
       reverse(x, y, z, dir);
-      const Node& node = nodes_[getIdx(x, y, z)];
+      const NodeCosts& node = costs_[getIdx(x, y, z)];
       if (dir == frDirEnum::W || dir == frDirEnum::E) {
         if (consider_ndr) {
           sol = std::max(node.fixedShapeCostPlanarHorz,
@@ -319,7 +481,7 @@ class FlexGridGraph
       }
     } else {
       correct(x, y, z, dir);
-      const Node& node = nodes_[getIdx(x, y, z)];
+      const NodeCosts& node = costs_[getIdx(x, y, z)];
       if (isOverrideShapeCost(x, y, z, dir)) {
         sol = 0;
       } else {
@@ -347,7 +509,7 @@ class FlexGridGraph
     }
     correct(x, y, z, dir);
     auto idx = getIdx(x, y, z);
-    return nodes_[idx].overrideShapeCostVia;
+    return costs_[idx].overrideShapeCostVia;
   }
   // gets route shape cost in the adjacent node following dir
   frUInt4 getRouteShapeCostAdj(frMIdx x,
@@ -361,19 +523,19 @@ class FlexGridGraph
       reverse(x, y, z, dir);
       auto idx = getIdx(x, y, z);
       if (consider_ndr) {
-        sol = std::max(nodes_[idx].routeShapeCostPlanar,
-                       nodes_[idx].routeShapeCostPlanarNDR);
+        sol = std::max(costs_[idx].routeShapeCostPlanar,
+                       costs_[idx].routeShapeCostPlanarNDR);
       } else {
-        sol = nodes_[idx].routeShapeCostPlanar;
+        sol = costs_[idx].routeShapeCostPlanar;
       }
     } else {
       correct(x, y, z, dir);
       auto idx = getIdx(x, y, z);
       if (consider_ndr) {
-        sol = std::max(nodes_[idx].routeShapeCostVia,
-                       nodes_[idx].routeShapeCostViaNDR);
+        sol = std::max(costs_[idx].routeShapeCostVia,
+                       costs_[idx].routeShapeCostViaNDR);
       } else {
-        sol = nodes_[idx].routeShapeCostVia;
+        sol = costs_[idx].routeShapeCostVia;
       }
     }
     return (sol);
@@ -394,11 +556,11 @@ class FlexGridGraph
     if (dir != frDirEnum::D && dir != frDirEnum::U) {
       reverse(x, y, z, dir);
       auto idx = getIdx(x, y, z);
-      sol += nodes_[idx].markerCostPlanar;
+      sol += costs_[idx].markerCostPlanar;
     } else {
       correct(x, y, z, dir);
       auto idx = getIdx(x, y, z);
-      sol += nodes_[idx].markerCostVia;
+      sol += costs_[idx].markerCostVia;
     }
     return (sol);
   }
@@ -564,48 +726,64 @@ class FlexGridGraph
   }
   void addRouteShapeCostPlanar(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.routeShapeCostPlanarNDR = addToByte(node.routeShapeCostPlanarNDR, 1);
+      costs.routeShapeCostPlanarNDR
+          = addToByte(costs.routeShapeCostPlanarNDR, 1);
+      node.routeShapeCostPlanarNDR = costs.routeShapeCostPlanarNDR != 0;
     } else {
-      node.routeShapeCostPlanar = addToByte(node.routeShapeCostPlanar, 1);
+      costs.routeShapeCostPlanar = addToByte(costs.routeShapeCostPlanar, 1);
+      node.routeShapeCostPlanar = costs.routeShapeCostPlanar != 0;
     }
   }
   void addRouteShapeCostVia(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.routeShapeCostViaNDR = addToByte(node.routeShapeCostViaNDR, 1);
+      costs.routeShapeCostViaNDR = addToByte(costs.routeShapeCostViaNDR, 1);
+      node.routeShapeCostViaNDR = costs.routeShapeCostViaNDR != 0;
     } else {
-      node.routeShapeCostVia = addToByte(node.routeShapeCostVia, 1);
+      costs.routeShapeCostVia = addToByte(costs.routeShapeCostVia, 1);
+      node.routeShapeCostVia = costs.routeShapeCostVia != 0;
     }
   }
   void subRouteShapeCostPlanar(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.routeShapeCostPlanarNDR
-          = subFromByte(node.routeShapeCostPlanarNDR, 1);
+      costs.routeShapeCostPlanarNDR
+          = subFromByte(costs.routeShapeCostPlanarNDR, 1);
+      node.routeShapeCostPlanarNDR = costs.routeShapeCostPlanarNDR != 0;
     } else {
-      node.routeShapeCostPlanar = subFromByte(node.routeShapeCostPlanar, 1);
+      costs.routeShapeCostPlanar = subFromByte(costs.routeShapeCostPlanar, 1);
+      node.routeShapeCostPlanar = costs.routeShapeCostPlanar != 0;
     }
   }
   void subRouteShapeCostVia(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.routeShapeCostViaNDR = subFromByte(node.routeShapeCostViaNDR, 1);
+      costs.routeShapeCostViaNDR = subFromByte(costs.routeShapeCostViaNDR, 1);
+      node.routeShapeCostViaNDR = costs.routeShapeCostViaNDR != 0;
     } else {
-      node.routeShapeCostVia = subFromByte(node.routeShapeCostVia, 1);
+      costs.routeShapeCostVia = subFromByte(costs.routeShapeCostVia, 1);
+      node.routeShapeCostVia = costs.routeShapeCostVia != 0;
     }
   }
   void resetRouteShapeCostVia(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.routeShapeCostViaNDR = 0;
+      costs.routeShapeCostViaNDR = 0;
+      node.routeShapeCostViaNDR = costs.routeShapeCostViaNDR != 0;
     } else {
-      node.routeShapeCostVia = 0;
+      costs.routeShapeCostVia = 0;
+      node.routeShapeCostVia = costs.routeShapeCostVia != 0;
     }
   }
   void addMarkerCostPlanar(frMIdx x, frMIdx y, frMIdx z)
@@ -613,29 +791,39 @@ class FlexGridGraph
     if (!isValid(x, y, z)) {
       return;
     }
-    auto& node = nodes_[getIdx(x, y, z)];
-    node.markerCostPlanar = addToByte(node.markerCostPlanar, 10);
+    const frMIdx idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
+    costs.markerCostPlanar = addToByte(costs.markerCostPlanar, 10);
+    node.markerCostPlanar = costs.markerCostPlanar != 0;
   }
   void addMarkerCostVia(frMIdx x, frMIdx y, frMIdx z)
   {
     if (!isValid(x, y, z)) {
       return;
     }
-    auto& node = nodes_[getIdx(x, y, z)];
-    node.markerCostVia = addToByte(node.markerCostVia, 10);
+    const frMIdx idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
+    costs.markerCostVia = addToByte(costs.markerCostVia, 10);
+    node.markerCostVia = costs.markerCostVia != 0;
   }
   void addMarkerCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
     correct(x, y, z, dir);
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
+      Node& node = nodes_[idx];
       switch (dir) {
         case frDirEnum::E:
         case frDirEnum::N:
-          node.markerCostPlanar = addToByte(node.markerCostPlanar, 10);
+          costs.markerCostPlanar = addToByte(costs.markerCostPlanar, 10);
+          node.markerCostPlanar = costs.markerCostPlanar != 0;
           break;
         case frDirEnum::U:
-          node.markerCostVia = addToByte(node.markerCostVia, 10);
+          costs.markerCostVia = addToByte(costs.markerCostVia, 10);
+          node.markerCostVia = costs.markerCostVia != 0;
           break;
         default:;
       }
@@ -647,11 +835,13 @@ class FlexGridGraph
       return true;
     }
     auto idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
     Node& node = nodes_[idx];
-    int currCost = node.markerCostPlanar;
+    int currCost = costs.markerCostPlanar;
     currCost *= d;
     currCost = std::max(0, currCost);
-    node.markerCostPlanar = currCost;
+    costs.markerCostPlanar = currCost;
+    node.markerCostPlanar = costs.markerCostPlanar != 0;
     return (currCost == 0);
   }
   bool decayMarkerCostVia(frMIdx x, frMIdx y, frMIdx z, float d)
@@ -660,11 +850,13 @@ class FlexGridGraph
       return true;
     }
     auto idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
     Node& node = nodes_[idx];
-    int currCost = node.markerCostVia;
+    int currCost = costs.markerCostVia;
     currCost *= d;
     currCost = std::max(0, currCost);
-    node.markerCostVia = currCost;
+    costs.markerCostVia = currCost;
+    node.markerCostVia = costs.markerCostVia != 0;
     return (currCost == 0);
   }
   bool decayMarkerCostPlanar(frMIdx x, frMIdx y, frMIdx z)
@@ -673,11 +865,13 @@ class FlexGridGraph
       return true;
     }
     auto idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
     Node& node = nodes_[idx];
-    int currCost = node.markerCostPlanar;
+    int currCost = costs.markerCostPlanar;
     currCost--;
     currCost = std::max(0, currCost);
-    node.markerCostPlanar = currCost;
+    costs.markerCostPlanar = currCost;
+    node.markerCostPlanar = costs.markerCostPlanar != 0;
     return (currCost == 0);
   }
   bool decayMarkerCostVia(frMIdx x, frMIdx y, frMIdx z)
@@ -686,11 +880,13 @@ class FlexGridGraph
       return true;
     }
     auto idx = getIdx(x, y, z);
+    NodeCosts& costs = costs_[idx];
     Node& node = nodes_[idx];
-    int currCost = node.markerCostVia;
+    int currCost = costs.markerCostVia;
     currCost--;
     currCost = std::max(0, currCost);
-    node.markerCostVia = currCost;
+    costs.markerCostVia = currCost;
+    node.markerCostVia = costs.markerCostVia != 0;
     return (currCost == 0);
   }
   bool decayMarkerCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir, float d)
@@ -698,25 +894,30 @@ class FlexGridGraph
     correct(x, y, z, dir);
     int currCost = 0;
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
+      Node& node = nodes_[idx];
       switch (dir) {
         case frDirEnum::E:
-          currCost = node.markerCostPlanar;
+          currCost = costs.markerCostPlanar;
           currCost *= d;
           currCost = std::max(0, currCost);
-          node.markerCostPlanar = currCost;
+          costs.markerCostPlanar = currCost;
+          node.markerCostPlanar = costs.markerCostPlanar != 0;
           break;
         case frDirEnum::N:
-          currCost = node.markerCostPlanar;
+          currCost = costs.markerCostPlanar;
           currCost *= d;
           currCost = std::max(0, currCost);
-          node.markerCostPlanar = currCost;
+          costs.markerCostPlanar = currCost;
+          node.markerCostPlanar = costs.markerCostPlanar != 0;
           break;
         case frDirEnum::U:
-          currCost = node.markerCostVia;
+          currCost = costs.markerCostVia;
           currCost *= d;
           currCost = std::max(0, currCost);
-          node.markerCostVia = currCost;
+          costs.markerCostVia = currCost;
+          node.markerCostVia = costs.markerCostVia != 0;
           break;
         default:;
       }
@@ -725,77 +926,99 @@ class FlexGridGraph
   }
   void addFixedShapeCostPlanar(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.fixedShapeCostPlanarHorzNDR
-          = addToByte(node.fixedShapeCostPlanarHorzNDR, 1);
-      node.fixedShapeCostPlanarVertNDR
-          = addToByte(node.fixedShapeCostPlanarVertNDR, 1);
+      costs.fixedShapeCostPlanarHorzNDR
+          = addToByte(costs.fixedShapeCostPlanarHorzNDR, 1);
+      node.fixedShapeCostPlanarHorzNDR = costs.fixedShapeCostPlanarHorzNDR != 0;
+      costs.fixedShapeCostPlanarVertNDR
+          = addToByte(costs.fixedShapeCostPlanarVertNDR, 1);
+      node.fixedShapeCostPlanarVertNDR = costs.fixedShapeCostPlanarVertNDR != 0;
     } else {
-      node.fixedShapeCostPlanarHorz
-          = addToByte(node.fixedShapeCostPlanarHorz, 1);
-      node.fixedShapeCostPlanarVert
-          = addToByte(node.fixedShapeCostPlanarVert, 1);
+      costs.fixedShapeCostPlanarHorz
+          = addToByte(costs.fixedShapeCostPlanarHorz, 1);
+      node.fixedShapeCostPlanarHorz = costs.fixedShapeCostPlanarHorz != 0;
+      costs.fixedShapeCostPlanarVert
+          = addToByte(costs.fixedShapeCostPlanarVert, 1);
+      node.fixedShapeCostPlanarVert = costs.fixedShapeCostPlanarVert != 0;
     }
   }
   void setFixedShapeCostPlanarVert(frMIdx idx, frUInt4 c, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.fixedShapeCostPlanarVertNDR = c;
+      costs.fixedShapeCostPlanarVertNDR = c;
+      node.fixedShapeCostPlanarVertNDR = costs.fixedShapeCostPlanarVertNDR != 0;
     } else {
-      node.fixedShapeCostPlanarVert = c;
+      costs.fixedShapeCostPlanarVert = c;
+      node.fixedShapeCostPlanarVert = costs.fixedShapeCostPlanarVert != 0;
     }
   }
   void setFixedShapeCostPlanarHorz(frMIdx idx, frUInt4 c, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.fixedShapeCostPlanarHorzNDR = c;
+      costs.fixedShapeCostPlanarHorzNDR = c;
+      node.fixedShapeCostPlanarHorzNDR = costs.fixedShapeCostPlanarHorzNDR != 0;
     } else {
-      node.fixedShapeCostPlanarHorz = c;
+      costs.fixedShapeCostPlanarHorz = c;
+      node.fixedShapeCostPlanarHorz = costs.fixedShapeCostPlanarHorz != 0;
     }
   }
   void addFixedShapeCostVia(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
     if (ndr) {
-      node.fixedShapeCostViaNDR = addToByte(node.fixedShapeCostViaNDR, 1);
+      costs.fixedShapeCostViaNDR = addToByte(costs.fixedShapeCostViaNDR, 1);
+      updateFixedShapeCostVia(idx);
     } else {
-      node.fixedShapeCostVia = addToByte(node.fixedShapeCostVia, 1);
+      costs.fixedShapeCostVia = addToByte(costs.fixedShapeCostVia, 1);
+      updateFixedShapeCostVia(idx);
     }
   }
   void setFixedShapeCostVia(frMIdx idx, frUInt4 c, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
     if (ndr) {
-      node.fixedShapeCostViaNDR = c;
+      costs.fixedShapeCostViaNDR = c;
+      updateFixedShapeCostVia(idx);
     } else {
-      node.fixedShapeCostVia = c;
+      costs.fixedShapeCostVia = c;
+      updateFixedShapeCostVia(idx);
     }
   }
   void subFixedShapeCostPlanar(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
     if (ndr) {
-      node.fixedShapeCostPlanarHorzNDR
-          = subFromByte(node.fixedShapeCostPlanarHorzNDR, 1);
-      node.fixedShapeCostPlanarVertNDR
-          = subFromByte(node.fixedShapeCostPlanarVertNDR, 1);
+      costs.fixedShapeCostPlanarHorzNDR
+          = subFromByte(costs.fixedShapeCostPlanarHorzNDR, 1);
+      node.fixedShapeCostPlanarHorzNDR = costs.fixedShapeCostPlanarHorzNDR != 0;
+      costs.fixedShapeCostPlanarVertNDR
+          = subFromByte(costs.fixedShapeCostPlanarVertNDR, 1);
+      node.fixedShapeCostPlanarVertNDR = costs.fixedShapeCostPlanarVertNDR != 0;
     } else {
-      node.fixedShapeCostPlanarHorz
-          = subFromByte(node.fixedShapeCostPlanarHorz, 1);
-      node.fixedShapeCostPlanarVert
-          = subFromByte(node.fixedShapeCostPlanarVert, 1);
+      costs.fixedShapeCostPlanarHorz
+          = subFromByte(costs.fixedShapeCostPlanarHorz, 1);
+      node.fixedShapeCostPlanarHorz = costs.fixedShapeCostPlanarHorz != 0;
+      costs.fixedShapeCostPlanarVert
+          = subFromByte(costs.fixedShapeCostPlanarVert, 1);
+      node.fixedShapeCostPlanarVert = costs.fixedShapeCostPlanarVert != 0;
     }
   }
   void subFixedShapeCostVia(frMIdx idx, bool ndr = false)
   {
-    auto& node = nodes_[idx];
+    NodeCosts& costs = costs_[idx];
     if (ndr) {
-      node.fixedShapeCostViaNDR = subFromByte(node.fixedShapeCostViaNDR, 1);
+      costs.fixedShapeCostViaNDR = subFromByte(costs.fixedShapeCostViaNDR, 1);
+      updateFixedShapeCostVia(idx);
     } else {
-      node.fixedShapeCostVia = subFromByte(node.fixedShapeCostVia, 1);
+      costs.fixedShapeCostVia = subFromByte(costs.fixedShapeCostVia, 1);
+      updateFixedShapeCostVia(idx);
     }
   }
 
@@ -822,52 +1045,60 @@ class FlexGridGraph
   // unsafe access
   void setSVia(frMIdx x, frMIdx y, frMIdx z)
   {
-    nodes_[getIdx(x, y, z)].hasSpecialVia = true;
+    costs_[getIdx(x, y, z)].hasSpecialVia = true;
   }
   void setOverrideShapeCostVia(frMIdx x, frMIdx y, frMIdx z)
   {
-    nodes_[getIdx(x, y, z)].overrideShapeCostVia = true;
+    const frMIdx idx = getIdx(x, y, z);
+    costs_[idx].overrideShapeCostVia = true;
+    updateFixedShapeCostVia(idx);
   }
   void resetOverrideShapeCostVia(frMIdx x, frMIdx y, frMIdx z)
   {
-    nodes_[getIdx(x, y, z)].overrideShapeCostVia = false;
+    const frMIdx idx = getIdx(x, y, z);
+    costs_[idx].overrideShapeCostVia = false;
+    updateFixedShapeCostVia(idx);
   }
   void setGridCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
     correct(x, y, z, dir);
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
       switch (dir) {
         case frDirEnum::E:
-          node.hasGridCostEast = true;
+          costs.hasGridCostEast = true;
           break;
         case frDirEnum::N:
-          node.hasGridCostNorth = true;
+          costs.hasGridCostNorth = true;
           break;
         case frDirEnum::U:
-          node.hasGridCostUp = true;
+          costs.hasGridCostUp = true;
           break;
         default:;
       }
+      updateEdgeCosts(idx);
     }
   }
   void setApCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
     correct(x, y, z, dir);
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
       switch (dir) {
         case frDirEnum::E:
-          node.hasApCostEast = true;
+          costs.hasApCostEast = true;
           break;
         case frDirEnum::N:
-          node.hasApCostNorth = true;
+          costs.hasApCostNorth = true;
           break;
         case frDirEnum::U:
-          node.hasApCostUp = true;
+          costs.hasApCostUp = true;
           break;
         default:;
       }
+      updateEdgeCosts(idx);
     }
   }
   void setGridCostE(frMIdx x, frMIdx y, frMIdx z)
@@ -875,21 +1106,27 @@ class FlexGridGraph
     if (marking_lines_) {
       return;
     }
-    nodes_[getIdx(x, y, z)].hasGridCostEast = true;
+    const frMIdx idx = getIdx(x, y, z);
+    costs_[idx].hasGridCostEast = true;
+    nodes_[idx].hasEdgeCostEast = true;
   }
   void setGridCostN(frMIdx x, frMIdx y, frMIdx z)
   {
     if (marking_lines_) {
       return;
     }
-    nodes_[getIdx(x, y, z)].hasGridCostNorth = true;
+    const frMIdx idx = getIdx(x, y, z);
+    costs_[idx].hasGridCostNorth = true;
+    nodes_[idx].hasEdgeCostNorth = true;
   }
   void setGridCostU(frMIdx x, frMIdx y, frMIdx z)
   {
     if (marking_lines_) {
       return;
     }
-    nodes_[getIdx(x, y, z)].hasGridCostUp = true;
+    const frMIdx idx = getIdx(x, y, z);
+    costs_[idx].hasGridCostUp = true;
+    nodes_[idx].hasEdgeCostUp = true;
   }
   // unsafe access, no idx check
   void resetSrc(frMIdx x, frMIdx y, frMIdx z)
@@ -913,38 +1150,42 @@ class FlexGridGraph
   {
     correct(x, y, z, dir);
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
       switch (dir) {
         case frDirEnum::E:
-          node.hasGridCostEast = false;
+          costs.hasGridCostEast = false;
           break;
         case frDirEnum::N:
-          node.hasGridCostNorth = false;
+          costs.hasGridCostNorth = false;
           break;
         case frDirEnum::U:
-          node.hasGridCostUp = false;
+          costs.hasGridCostUp = false;
           break;
         default:;
       }
+      updateEdgeCosts(idx);
     }
   }
   void resetApCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
     correct(x, y, z, dir);
     if (isValid(x, y, z)) {
-      Node& node = nodes_[getIdx(x, y, z)];
+      const frMIdx idx = getIdx(x, y, z);
+      NodeCosts& costs = costs_[idx];
       switch (dir) {
         case frDirEnum::E:
-          node.hasApCostEast = false;
+          costs.hasApCostEast = false;
           break;
         case frDirEnum::N:
-          node.hasApCostNorth = false;
+          costs.hasApCostNorth = false;
           break;
         case frDirEnum::U:
-          node.hasApCostUp = false;
+          costs.hasApCostUp = false;
           break;
         default:;
       }
+      updateEdgeCosts(idx);
     }
   }
 
@@ -1107,6 +1348,8 @@ class FlexGridGraph
   {
     nodes_.clear();
     nodes_.shrink_to_fit();
+    costs_.clear();
+    costs_.shrink_to_fit();
     line_base_.clear();
     line_base_.shrink_to_fit();
     line_start_.clear();
@@ -1140,7 +1383,8 @@ class FlexGridGraph
 
   void printNode(frMIdx x, frMIdx y, frMIdx z)
   {
-    Node& n = nodes_[getIdx(x, y, z)];
+    const Node& n = nodes_[getIdx(x, y, z)];
+    const NodeCosts& c = costs_[getIdx(x, y, z)];
     std::cout << "\nNode ( " << x << " " << y << " " << z << " ) (idx) / "
               << " ( " << xCoords_[x] << " " << yCoords_[y] << " ) (coords)\n";
     std::cout << "hasEastEdge " << ((n.adjEdgeMask & kEdgeE) != 0) << "\n";
@@ -1149,19 +1393,19 @@ class FlexGridGraph
     std::cout << "isBlockedEast " << +n.isBlockedEast << "\n";
     std::cout << "isBlockedNorth " << +n.isBlockedNorth << "\n";
     std::cout << "isBlockedUp " << +n.isBlockedUp << "\n";
-    std::cout << "hasSpecialVia " << +n.hasSpecialVia << "\n";
-    std::cout << "overrideShapeCostVia " << +n.overrideShapeCostVia << "\n";
-    std::cout << "hasGridCostEast " << +n.hasGridCostEast << "\n";
-    std::cout << "hasGridCostNorth " << +n.hasGridCostNorth << "\n";
-    std::cout << "hasGridCostUp " << +n.hasGridCostUp << "\n";
-    std::cout << "routeShapeCostPlanar " << +n.routeShapeCostPlanar << "\n";
-    std::cout << "routeShapeCostVia " << +n.routeShapeCostVia << "\n";
-    std::cout << "markerCostPlanar " << +n.markerCostPlanar << "\n";
-    std::cout << "markerCostVia " << +n.markerCostVia << "\n";
-    std::cout << "fixedShapeCostVia " << +n.fixedShapeCostVia << "\n";
-    std::cout << "fixedShapeCostPlanarHorz " << +n.fixedShapeCostPlanarHorz
+    std::cout << "hasSpecialVia " << +c.hasSpecialVia << "\n";
+    std::cout << "overrideShapeCostVia " << +c.overrideShapeCostVia << "\n";
+    std::cout << "hasGridCostEast " << +c.hasGridCostEast << "\n";
+    std::cout << "hasGridCostNorth " << +c.hasGridCostNorth << "\n";
+    std::cout << "hasGridCostUp " << +c.hasGridCostUp << "\n";
+    std::cout << "routeShapeCostPlanar " << +c.routeShapeCostPlanar << "\n";
+    std::cout << "routeShapeCostVia " << +c.routeShapeCostVia << "\n";
+    std::cout << "markerCostPlanar " << +c.markerCostPlanar << "\n";
+    std::cout << "markerCostVia " << +c.markerCostVia << "\n";
+    std::cout << "fixedShapeCostVia " << +c.fixedShapeCostVia << "\n";
+    std::cout << "fixedShapeCostPlanarHorz " << +c.fixedShapeCostPlanarHorz
               << "\n";
-    std::cout << "fixedShapeCostPlanarVert " << +n.fixedShapeCostPlanarVert
+    std::cout << "fixedShapeCostPlanarVert " << +c.fixedShapeCostPlanarVert
               << "\n";
   }
 
@@ -1198,50 +1442,87 @@ class FlexGridGraph
   static constexpr uint8_t kEdgeN = 1u << (static_cast<int>(frDirEnum::N) - 1);
   static constexpr uint8_t kEdgeU = 1u << (static_cast<int>(frDirEnum::U) - 1);
 
+  // What the maze search reads of a node, in one word: the search visits nodes
+  // all over the graph and is bound by cache misses. The has*Cost and is*
+  // flags derived from NodeCosts are kept in step by the setters.
   struct Node
   {
-    Node() { std::memset(this, 0, sizeof(Node)); }
-    // Bytes 0..2: flags, A* prevDir, and guide bit (7 bits unused)
-    uint8_t isBlockedEast : 1;
-    uint8_t isBlockedNorth : 1;
-    uint8_t isBlockedUp : 1;
-    uint8_t isSrc : 1;
-    uint8_t isDst : 1;
-    uint8_t hasSpecialVia : 1;
-    uint8_t overrideShapeCostVia : 1;
-    uint8_t hasGridCostEast : 1;
-    uint8_t hasGridCostNorth : 1;
-    uint8_t hasGridCostUp : 1;
-    uint8_t hasApCostEast : 1;
-    uint8_t hasApCostNorth : 1;
-    uint8_t hasApCostUp : 1;
-    uint8_t prevDir : 3;
+    // Mask of incident edges (D, S, W, E, N, U)
+    uint32_t adjEdgeMask : 6 = 0;
+    uint32_t prevDir : 3 = 0;  // A*
+    uint32_t isSrc : 1 = 0;
+    uint32_t isDst : 1 = 0;
+    // Exactly two collinear planar edges and no via edge.
+    uint32_t isPassThrough : 1 = 0;
     // XORed with defaultGuide_ so zero-initialized nodes match the default
     // without a pass over nodes_. 0 means no guide when followGuide is
     // true, or in guide when false. Read via nodeHasGuide().
-    uint8_t guideDiffersFromDefault : 1;
-    // Exactly two collinear planar edges and no via edge.
-    uint8_t isPassThrough : 1;
-    uint8_t unused : 6;
-    // Byte 3: 6-bit mask of incident edges (D, S, W, E, N, U)
-    uint8_t adjEdgeMask;
-    // Bytes 4..15
-    CostByte routeShapeCostPlanar;
-    CostByte routeShapeCostVia;
-    CostByte markerCostPlanar;
-    CostByte markerCostVia;
-    CostByte fixedShapeCostVia;
-    CostByte fixedShapeCostPlanarHorz;
-    CostByte fixedShapeCostPlanarVert;
-    CostByte routeShapeCostPlanarNDR;
-    CostByte routeShapeCostViaNDR;
-    CostByte fixedShapeCostViaNDR;
-    CostByte fixedShapeCostPlanarHorzNDR;
-    CostByte fixedShapeCostPlanarVertNDR;
+    uint32_t guideDiffersFromDefault : 1 = 0;
+    // True when the edge has a grid cost or an access point cost.
+    uint32_t hasEdgeCostEast : 1 = 0;
+    uint32_t hasEdgeCostNorth : 1 = 0;
+    uint32_t hasEdgeCostUp : 1 = 0;
+    uint32_t isBlockedEast : 1 = 0;
+    uint32_t isBlockedNorth : 1 = 0;
+    uint32_t isBlockedUp : 1 = 0;
+    // True when the count of the same name in NodeCosts is not zero.
+    uint32_t routeShapeCostPlanar : 1 = 0;
+    uint32_t routeShapeCostVia : 1 = 0;
+    uint32_t markerCostPlanar : 1 = 0;
+    uint32_t markerCostVia : 1 = 0;
+    uint32_t fixedShapeCostPlanarHorz : 1 = 0;
+    uint32_t fixedShapeCostPlanarVert : 1 = 0;
+    uint32_t routeShapeCostPlanarNDR : 1 = 0;
+    uint32_t routeShapeCostViaNDR : 1 = 0;
+    uint32_t fixedShapeCostPlanarHorzNDR : 1 = 0;
+    uint32_t fixedShapeCostPlanarVertNDR : 1 = 0;
+    // As above, but false under an overrideShapeCostVia.
+    uint32_t fixedShapeCostVia : 1 = 0;
+    uint32_t fixedShapeCostViaNDR : 1 = 0;
+    uint32_t unused : 1 = 0;
   };
-#ifndef DEBUG_DRT_UNDERFLOW
-  static_assert(sizeof(Node) == 16);
-#endif
+  static_assert(sizeof(Node) == 4);
+  // The state of a node that the maze search does not read.
+  struct NodeCosts
+  {
+    uint8_t hasSpecialVia : 1 = 0;
+    uint8_t overrideShapeCostVia : 1 = 0;
+    uint8_t hasGridCostEast : 1 = 0;
+    uint8_t hasGridCostNorth : 1 = 0;
+    uint8_t hasGridCostUp : 1 = 0;
+    uint8_t hasApCostEast : 1 = 0;
+    uint8_t hasApCostNorth : 1 = 0;
+    uint8_t hasApCostUp : 1 = 0;
+    CostByte routeShapeCostPlanar = 0;
+    CostByte routeShapeCostVia = 0;
+    CostByte markerCostPlanar = 0;
+    CostByte markerCostVia = 0;
+    CostByte fixedShapeCostVia = 0;
+    CostByte fixedShapeCostPlanarHorz = 0;
+    CostByte fixedShapeCostPlanarVert = 0;
+    CostByte routeShapeCostPlanarNDR = 0;
+    CostByte routeShapeCostViaNDR = 0;
+    CostByte fixedShapeCostViaNDR = 0;
+    CostByte fixedShapeCostPlanarHorzNDR = 0;
+    CostByte fixedShapeCostPlanarVertNDR = 0;
+  };
+  void updateFixedShapeCostVia(frMIdx idx)
+  {
+    const NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
+    node.fixedShapeCostVia
+        = !costs.overrideShapeCostVia && costs.fixedShapeCostVia != 0;
+    node.fixedShapeCostViaNDR
+        = !costs.overrideShapeCostVia && costs.fixedShapeCostViaNDR != 0;
+  }
+  void updateEdgeCosts(frMIdx idx)
+  {
+    const NodeCosts& costs = costs_[idx];
+    Node& node = nodes_[idx];
+    node.hasEdgeCostEast = costs.hasGridCostEast | costs.hasApCostEast;
+    node.hasEdgeCostNorth = costs.hasGridCostNorth | costs.hasApCostNorth;
+    node.hasEdgeCostUp = costs.hasGridCostUp | costs.hasApCostUp;
+  }
   bool nodeHasGuide(const Node& node) const
   {
     return static_cast<bool>(node.guideDiffersFromDefault) ^ defaultGuide_;
@@ -1251,6 +1532,7 @@ class FlexGridGraph
   // The coordinate vectors span the ext box, so maze indices outside this range
   // name a location that has no node.
   frVector<Node> nodes_;
+  frVector<NodeCosts> costs_;  // indexed like nodes_
   // The nodes of a layer lie on lines along its preferred direction: rows on a
   // horizontal layer and columns on a vertical one. Only lines that have an
   // edge store state, unless kStoreAllLines. line_start_[line_base_[z] + line]
@@ -1296,6 +1578,89 @@ class FlexGridGraph
   frVector<std::set<odb::Point>> ap_locs_;
   std::ofstream dump_file_;
   bool debug_{false};
+  upstream::FlexWavefront* up_wavefront_ = nullptr;
+  int verify_ = 0;
+  int verify_fallback_ = 0;
+  std::optional<upstream::FlexWavefrontGrid> expandUp(
+    upstream::FlexWavefrontGrid& currGrid,
+    const Node& currNode,
+    const Node& nextNode,
+    frMIdx gridX,
+    frMIdx gridY,
+    frMIdx gridZ,
+    frCoord edgeLength,
+    frLayer* layer,
+    const frDirEnum& dir,
+    const FlexMazeIdx& dstMazeIdx1,
+    const FlexMazeIdx& dstMazeIdx2,
+    const odb::Point& centerPt,
+    bool route_with_jumpers);
+  std::optional<upstream::FlexWavefrontGrid> expandWavefrontUp(
+    upstream::FlexWavefrontGrid& currGrid,
+    frMIdx currNodeIdx,
+    const FlexMazeIdx& dstMazeIdx1,
+    const FlexMazeIdx& dstMazeIdx2,
+    const odb::Point& centerPt,
+    bool route_with_jumpers);
+  frCost getEstCostUp(const FlexMazeIdx& next,
+                                 const FlexMazeIdx& dstMazeIdx1,
+                                 const FlexMazeIdx& dstMazeIdx2,
+                                 const frDirEnum& dir,
+                                 frCoord edgeLength) const;
+  frDirEnum getLastDirUp(
+    const std::bitset<WAVEFRONTBITSIZE>& buffer) const;
+  frCost getNextPathCostUp(const upstream::FlexWavefrontGrid& currGrid,
+                                      const Node& currNode,
+                                      const Node& nextNode,
+                                      const frDirEnum& dir,
+                                      const FlexMazeIdx& stop,
+                                      frCoord edgeLength,
+                                      frLayer* layer,
+                                      bool route_with_jumpers) const;
+  template <bool kWatermark>
+frCost getNextPathCostImplUp(const upstream::FlexWavefrontGrid& currGrid,
+                                          const Node& currNode,
+                                          const Node& nextNode,
+                                          const frDirEnum& dir,
+                                          const FlexMazeIdx& stop,
+                                          frCoord edgeLength,
+                                          frLayer* layer,
+                                          bool route_with_jumpers) const;
+  template <bool kWatermark>
+void addPassThroughCostsUp(
+    std::conditional_t<kWatermark, uint64_t, frCost>& pathCost,
+    const upstream::FlexWavefrontGrid& currGrid,
+    const frDirEnum dir,
+    const FlexMazeIdx& stop,
+    frLayer* layer,
+    const bool route_with_jumpers) const;
+  template <bool kWatermark>
+frCost getNodeEdgeCostUp(const Node& currNode,
+                                      const Node& nextNode,
+                                      frDirEnum dir,
+                                      frMIdx gridZ,
+                                      frCoord edgeLength,
+                                      frLayer* layer,
+                                      bool considerNDR,
+                                      bool route_with_jumpers) const;
+  bool useNDRCostsUp(const upstream::FlexWavefrontGrid& p) const;
+  FlexMazeIdx getTailIdxUp(const FlexMazeIdx& currIdx,
+                                      const upstream::FlexWavefrontGrid& currGrid) const;
+  void traceBackPathUp(const upstream::FlexWavefrontGrid& currGrid,
+                                  std::vector<FlexMazeIdx>& path,
+                                  std::vector<FlexMazeIdx>& root,
+                                  FlexMazeIdx& ccMazeIdx1,
+                                  FlexMazeIdx& ccMazeIdx2) const;
+  upstream::FlexWavefrontGrid takeNextUp(
+    std::optional<upstream::FlexWavefrontGrid>& bypass);
+  bool searchUp(std::vector<FlexMazeIdx>& connComps,
+                           drPin* nextPin,
+                           std::vector<FlexMazeIdx>& path,
+                           FlexMazeIdx& ccMazeIdx1,
+                           FlexMazeIdx& ccMazeIdx2,
+                           const odb::Point& centerPt,
+                           std::map<FlexMazeIdx, frBox3D*>& mazeIdx2TaperBox,
+                           bool route_with_jumpers);
   frUInt4 curr_id_{1};
 
   void printExpansion(const FlexWavefrontGrid& currGrid,
@@ -1532,6 +1897,38 @@ class FlexGridGraph
                          frLayer* layer,
                          bool considerNDR,
                          bool route_with_jumpers) const;
+  // The same search as the loop in search(), on compact queue entries and on
+  // costs computed once per search. It pops and expands the same entries in the
+  // same order. It has no support for watermarks, the GUI or debug output.
+  // Returns whether there is a path, and sets found and buffer to the entry
+  // that reached the destination. Returns nothing, with the search half done,
+  // when only the layout of the plain queue decides the order.
+  template <bool kNdr>
+  std::optional<bool> searchCompact(
+      const std::vector<FlexMazeIdx>& sources,
+      const std::map<FlexMazeIdx, frBox3D*>* taper_boxes,
+      const FlexMazeIdx& dst_idx1,
+      const FlexMazeIdx& dst_idx2,
+      const odb::Point& center_pt,
+      bool route_with_jumpers,
+      FlexMazeIdx& found,
+      BackTraceBuffer& buffer);
+  // Expands the entry in slot. Returns the slot of the best successor when it
+  // is to be popped next, otherwise CompactWavefront::kNone.
+  template <bool kNdr>
+  uint32_t expandCompact(CompactWavefront& wavefront,
+                         const CompactSearch& search,
+                         uint32_t slot);
+  void initCompactSearch(CompactSearch& search,
+                         const FlexMazeIdx& dst_idx1,
+                         const FlexMazeIdx& dst_idx2,
+                         const odb::Point& center_pt,
+                         bool route_with_jumpers) const;
+  // True when a wire at this place on the destination layer would have a
+  // forbidden via spacing to the pin. See getEstCost.
+  bool isForbiddenNearDst(const FlexMazeIdx& next,
+                          const FlexMazeIdx& dstMazeIdx1,
+                          const FlexMazeIdx& dstMazeIdx2) const;
   frDirEnum getLastDir(BackTraceBuffer buffer) const;
   void traceBackPath(const FlexWavefrontGrid& currGrid,
                      std::vector<FlexMazeIdx>& path,
