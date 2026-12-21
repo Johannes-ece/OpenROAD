@@ -41,7 +41,7 @@ jobs:
         run: |
           flags=
           case "$GITHUB_REF_NAME" in claude/build-opt-*) flags=--config=opt;; esac
-          bazelisk build $flags --curses=no --show_progress_rate_limit=60 \
+          bazelisk build $flags --keep_going --curses=no --show_progress_rate_limit=60 \
             //:openroad
           cp -L bazel-bin/openroad/openroad openroad.bin
           sha256sum openroad.bin | tee openroad.sha256
