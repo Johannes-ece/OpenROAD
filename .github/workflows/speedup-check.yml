@@ -61,7 +61,9 @@ jobs:
           diff -r sta-base/test/results sta-new/test/results
 
       - name: Module tests, release vs patched
+        shell: bash
         run: |
+          set -o pipefail
           status=0
           for mod in drt grt dbSta rsz gpl cts; do
             .github/speedup/compare_tests.sh "$mod" \

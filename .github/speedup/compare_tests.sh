@@ -15,8 +15,13 @@ for v in base new; do
   mkdir -p "$out/$v"
   git -C "$root" archive HEAD "src/$mod" test | tar x -C "$out/$v"
 done
+# Each copy's directory is replaced by @ROOT@, since tests write absolute
+# paths into logs and scripts.
+norm() {
+  sed -e "s#$out/base#@ROOT@#g" -e "s#$out/new#@ROOT@#g" "$1"
+}
 filt() {
-  grep -v -E 'elapsed time|cpu time|memory =|peak =|[Rr]untime|seconds|^OpenROAD |Features included|license|^This program|^Copyright|GNU' "$1"
+  norm "$1" | grep -v -E 'elapsed time|cpu time|memory =|peak =|[Rr]untime|seconds|^OpenROAD |Features included|license|^This program|^Copyright|GNU'
 }
 same=0; diff_count=0
 for t in $tests; do
@@ -29,7 +34,11 @@ for t in $tests; do
   d=0
   cmp -s <(filt "$out/base/src/$mod/test/$t.log") <(filt "$out/new/src/$mod/test/$t.log") || d=1
   for f in $(cd "$out/base/src/$mod/test" && ls results 2>/dev/null | grep -E "^$t[-_.]"); do
-    cmp -s "$out/base/src/$mod/test/results/$f" "$out/new/src/$mod/test/results/$f" || d=1
+    if ! cmp -s <(norm "$out/base/src/$mod/test/results/$f") \
+        <(norm "$out/new/src/$mod/test/results/$f"); then
+      d=1
+      echo "  result file differs: $f"
+    fi
   done
   if [ $d = 0 ]; then
     same=$((same + 1)); echo "SAME $mod/$t"
