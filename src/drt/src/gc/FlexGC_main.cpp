@@ -658,14 +658,18 @@ bool FlexGCWorker::Impl::checkMetalSpacing_short_skipFixed(
     gtl::bloat(bloatMarkerRect, gtl::VERTICAL, 1);
   }
   using boost::polygon::operators::operator&;
+  // Skip only if neither net has route shapes in the marker area; the
+  // second net's shapes are not needed once the first has some, or when
+  // both rects are of the same net.
   auto& polys1 = net1->getPolygons(layerNum, false);
-  auto intersection_polys1 = polys1 & bloatMarkerRect;
-  auto& polys2 = net2->getPolygons(layerNum, false);
-  auto intersection_polys2 = polys2 & bloatMarkerRect;
-  if (gtl::empty(intersection_polys1) && gtl::empty(intersection_polys2)) {
+  if (!gtl::empty(polys1 & bloatMarkerRect)) {
+    return false;
+  }
+  if (net2 == net1) {
     return true;
   }
-  return false;
+  auto& polys2 = net2->getPolygons(layerNum, false);
+  return gtl::empty(polys2 & bloatMarkerRect);
 }
 
 bool FlexGCWorker::Impl::checkMetalSpacing_short_skipSameNet(
@@ -748,6 +752,20 @@ void FlexGCWorker::Impl::checkMetalSpacing_short(
     return;
   }
 
+  // The skip tests below have no side effects, so the constant-time
+  // same-net ones from checkMetalSpacing_short_skipSameNet run first.
+  if (net1 == net2) {
+    const int64_t minWidth = getTech()->getLayer(layerNum)->getMinWidth();
+    const auto xLen = gtl::delta(markerRect, gtl::HORIZONTAL);
+    const auto yLen = gtl::delta(markerRect, gtl::VERTICAL);
+    if (xLen * xLen + yLen * yLen >= minWidth * minWidth
+        || gtl::delta(*rect1, gtl::HORIZONTAL) < minWidth
+        || gtl::delta(*rect1, gtl::VERTICAL) < minWidth
+        || gtl::delta(*rect2, gtl::HORIZONTAL) < minWidth
+        || gtl::delta(*rect2, gtl::VERTICAL) < minWidth) {
+      return;
+    }
+  }
   // skip if marker area does not have route shape, must exclude touching
   if (checkMetalSpacing_short_skipFixed(rect1, rect2, markerRect)) {
     return;
