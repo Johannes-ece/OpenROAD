@@ -607,8 +607,8 @@ void RepairDesign::repairClkNets(double max_wire_length)
   slew_margin_ = 0.0;
   cap_margin_ = 0.0;
 
-  // Need slews to resize inserted buffers.
-  sta_->findDelays();
+  // Need slews of the clock nets to resize inserted buffers.
+  sta_->findClkDelays();
 
   int slew_violations = 0;
   int cap_violations = 0;

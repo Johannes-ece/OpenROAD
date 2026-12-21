@@ -238,6 +238,7 @@ inline WireSegment& TechChar::createWireSegment(uint8_t length,
                                                 uint8_t inputCap,
                                                 uint8_t inputSlew)
 {
+  lengthToSegments_.clear();
   wireSegments_.emplace_back(
       length, load, outputSlew, power, delay, inputCap, inputSlew);
 
@@ -275,6 +276,32 @@ void TechChar::forEachWireSegment(
       func(idx, wireSegments_[idx]);
     }
   }
+}
+
+const std::vector<TechChar::SegmentSummary>& TechChar::getSegmentsByLength(
+    const uint8_t length) const
+{
+  auto [itr, inserted] = lengthToSegments_.try_emplace(length);
+  std::vector<SegmentSummary>& segments = itr->second;
+  if (inserted) {
+    for (int load = 1; load <= getMaxCapacitance(); ++load) {
+      for (int outSlew = 1; outSlew <= getMaxSlew(); ++outSlew) {
+        forEachWireSegment(length,
+                           load,
+                           outSlew,
+                           [&](unsigned key, const WireSegment& seg) {
+                             segments.push_back(
+                                 {.key = key,
+                                  .delay = seg.getDelay(),
+                                  .wl2FirstBuffer = seg.getWl2FirstBuffer(),
+                                  .numBuffers = seg.getNumBuffers(),
+                                  .inputCap = seg.getInputCap(),
+                                  .inputSlew = seg.getInputSlew()});
+                           });
+      }
+    }
+  }
+  return segments;
 }
 
 void TechChar::report() const

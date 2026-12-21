@@ -154,6 +154,22 @@ class TechChar
       uint8_t outputSlew,
       const std::function<void(unsigned, const WireSegment&)>& func) const;
 
+  // The values of a wire segment that choosing a segment depends on.
+  struct SegmentSummary
+  {
+    unsigned key;
+    unsigned delay;
+    int wl2FirstBuffer;
+    unsigned numBuffers;
+    int inputCap;
+    int inputSlew;
+  };
+
+  // All segments of the length with a load and an output slew from one to the
+  // maximum, ordered by load, output slew and key. The reference is valid until
+  // a segment is added.
+  const std::vector<SegmentSummary>& getSegmentsByLength(uint8_t length) const;
+
   const WireSegment& getWireSegment(unsigned idx) const
   {
     return wireSegments_[idx];
@@ -325,6 +341,8 @@ class TechChar
 
   std::deque<WireSegment> wireSegments_;
   std::unordered_map<Key, std::deque<unsigned>> keyToWireSegments_;
+  mutable std::unordered_map<uint8_t, std::vector<SegmentSummary>>
+      lengthToSegments_;
 
   CtsOptions* options_;
   odb::dbDatabase* db_;

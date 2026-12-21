@@ -1726,37 +1726,32 @@ unsigned HTreeBuilder::computeMinDelaySegment(const unsigned length,
   unsigned minBufKey = std::numeric_limits<unsigned>::max();
   unsigned minBufDelay = std::numeric_limits<unsigned>::max();
 
-  for (int load = 1; load <= techChar_->getMaxCapacitance(); ++load) {
-    for (int outSlew = 1; outSlew <= techChar_->getMaxSlew(); ++outSlew) {
-      techChar_->forEachWireSegment(
-          length, load, outSlew, [&](unsigned key, const WireSegment& seg) {
-            if (std::abs((int) seg.getInputCap() - (int) inputCap) > tolerance
-                || std::abs((int) seg.getInputSlew() - (int) inputSlew)
-                       > tolerance) {
-              return;
-            }
+  for (const TechChar::SegmentSummary& seg :
+       techChar_->getSegmentsByLength(length)) {
+    if (std::abs(seg.inputCap - (int) inputCap) > tolerance
+        || std::abs(seg.inputSlew - (int) inputSlew) > tolerance) {
+      continue;
+    }
 
-            if (seg.isBuffered()
-                && (currWl + seg.getWl2FirstBuffer() > wirelengthThreshold)) {
-              return;
-            }
+    const bool isBuffered = seg.numBuffers > 0;
+    if (isBuffered && (currWl + seg.wl2FirstBuffer > wirelengthThreshold)) {
+      continue;
+    }
 
-            if (!seg.isBuffered()
-                && (currWl + seg.getWl2FirstBuffer()
-                    > wirelengthThreshold - techChar_->getMinSegmentLength())) {
-              return;
-            }
+    if (!isBuffered
+        && (currWl + seg.wl2FirstBuffer
+            > wirelengthThreshold - techChar_->getMinSegmentLength())) {
+      continue;
+    }
 
-            if (seg.getDelay() < minDelay) {
-              minDelay = seg.getDelay();
-              minKey = key;
-            }
+    if (seg.delay < minDelay) {
+      minDelay = seg.delay;
+      minKey = seg.key;
+    }
 
-            if (seg.isBuffered() && seg.getDelay() < minBufDelay) {
-              minBufDelay = seg.getDelay();
-              minBufKey = key;
-            }
-          });
+    if (isBuffered && seg.delay < minBufDelay) {
+      minBufDelay = seg.delay;
+      minBufKey = seg.key;
     }
   }
 
@@ -1830,38 +1825,32 @@ unsigned HTreeBuilder::computeMinDelaySegment(const unsigned length,
   unsigned minBufKeyFallback = std::numeric_limits<unsigned>::max();
   unsigned minDelayFallback = std::numeric_limits<unsigned>::max();
 
-  for (int load = 1; load <= techChar_->getMaxCapacitance(); ++load) {
-    for (int outSlew = 1; outSlew <= techChar_->getMaxSlew(); ++outSlew) {
-      techChar_->forEachWireSegment(
-          length, load, outSlew, [&](unsigned key, const WireSegment& seg) {
-            // Same as the other functions, however, forces a segment
-            // to have a buffer in a specific location.
-            const unsigned normalLength = length;
-            if (!seg.isBuffered() && seg.getDelay() < minDelay) {
-              minDelay = seg.getDelay();
-              minKey = key;
-            }
-            if (seg.isBuffered() && seg.getDelay() < minBufDelay
-                && seg.getNumBuffers() == 1) {
-              // If buffer is in the range of 10% of the expected location, save
-              // its key.
-              if (seg.getBufferLocation(0)
-                      > ((((double) normalLength + (double) expectedLength)
-                          / (double) normalLength)
-                         * 0.9)
-                  && seg.getBufferLocation(0)
-                         < ((((double) normalLength + (double) expectedLength)
-                             / (double) normalLength)
-                            * 1.1)) {
-                minBufDelay = seg.getDelay();
-                minBufKey = key;
-              }
-              if (seg.getDelay() < minDelayFallback) {
-                minDelayFallback = seg.getDelay();
-                minBufKeyFallback = key;
-              }
-            }
-          });
+  // Same as the other functions, however, forces a segment
+  // to have a buffer in a specific location.
+  const unsigned normalLength = length;
+  const double expectedLocation
+      = ((double) normalLength + (double) expectedLength)
+        / (double) normalLength;
+  for (const TechChar::SegmentSummary& seg :
+       techChar_->getSegmentsByLength(length)) {
+    if (seg.numBuffers == 0 && seg.delay < minDelay) {
+      minDelay = seg.delay;
+      minKey = seg.key;
+    }
+    if (seg.numBuffers == 1 && seg.delay < minBufDelay) {
+      // If buffer is in the range of 10% of the expected location, save
+      // its key.
+      const double location
+          = techChar_->getWireSegment(seg.key).getBufferLocation(0);
+      if (location > expectedLocation * 0.9
+          && location < expectedLocation * 1.1) {
+        minBufDelay = seg.delay;
+        minBufKey = seg.key;
+      }
+      if (seg.delay < minDelayFallback) {
+        minDelayFallback = seg.delay;
+        minBufKeyFallback = seg.key;
+      }
     }
   }
 

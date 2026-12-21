@@ -89,7 +89,7 @@ void LatencyBalancer::initSta()
     openSta_->ensureClkNetwork(mode);
   }
   // Only clock arrivals at the sinks are read; data arrivals are not.
-  openSta_->ensureClkArrivals();
+  openSta_->ensureClkArrivalsOnly();
   timingGraph_ = openSta_->graph();
 }
 

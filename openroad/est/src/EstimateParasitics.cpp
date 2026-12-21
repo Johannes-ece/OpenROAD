@@ -6,6 +6,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include "odb/dbShape.h"
 #include "odb/dbTypes.h"
 #include "odb/geom.h"
+#include "sta/Debug.hh"
 #include "sta/ArcDelayCalc.hh"
 #include "sta/Clock.hh"
 #include "sta/Liberty.hh"
@@ -68,6 +70,12 @@ using sta::Scene;
 using odb::dbInst;
 using odb::dbMasterType;
 using odb::dbModInst;
+
+static void connectedPins(const sta::Net* net,
+                          sta::Network* network,
+                          sta::dbNetwork* db_network,
+                          // Return value.
+                          std::vector<PinLoc>& pins);
 
 EstimateParasitics::EstimateParasitics(utl::Logger* logger,
                                        utl::ServiceRegistry* service_registry,
@@ -1253,6 +1261,466 @@ void EstimateParasitics::makePadParasitic(const sta::Net* net,
   }
 }
 
+namespace {
+
+// RC tree of a net for estimateReducedParasitic(). The nodes are the Steiner
+// points followed by the pins. Kept between nets to reuse the memory.
+struct RCTree
+{
+  enum class ResType
+  {
+    kWire,   // wire, with capacitance at its ends
+    kSmall,  // zero length wire, only for the connectivity
+    kVia     // between a pin and its Steiner point
+  };
+
+  struct Res
+  {
+    int node1;
+    int node2;
+    ResType type;
+    // kWire
+    double dx{0.0};
+    double dy{0.0};
+    double length{0.0};  // meters
+    // kVia
+    int via{0};  // index into via_layers
+  };
+
+  // Values of a load pin for one scene, by rise/fall and min/max.
+  static constexpr int kLaneCount
+      = sta::RiseFall::index_count * sta::MinMax::index_count;
+
+  void clear()
+  {
+    pinlocs.clear();
+    x.clear();
+    y.clear();
+    resistors.clear();
+    via_layers.clear();
+  }
+  void connect(int node1, int node2, ResType type)
+  {
+    resistors.push_back({.node1 = node1, .node2 = node2, .type = type});
+  }
+  int nodeCount() const { return steiner_count + pinlocs.size(); }
+  int pinNode(const int pin_index) const { return steiner_count + pin_index; }
+
+  void makeAdjacency();
+  bool findOrder(int root);
+  void reduce(const std::vector<float>& pin_caps,
+              float& c2,
+              float& rpi,
+              float& c1);
+
+  std::vector<PinLoc> pinlocs;
+  std::vector<int> x;
+  std::vector<int> y;
+  std::vector<bool> connected;
+  int steiner_count{0};
+  std::vector<Res> resistors;
+  std::vector<odb::dbTechLayer*> via_layers;
+
+  // Resistors of each node in the order they were made, without those that
+  // connect a node to itself.
+  std::vector<int> adj_begin;
+  std::vector<int> adj;
+  std::vector<int> adj_fill;
+
+  // Nodes reachable from the driver, from the driver down.
+  std::vector<int> order;
+  std::vector<int> parent_res;
+
+  // Values for one scene.
+  std::vector<float> wire_caps;   // by node
+  std::vector<float> res_values;  // by resistor
+
+  // Results for one scene, min/max and rise/fall.
+  std::vector<double> y1;
+  std::vector<double> y2;
+  std::vector<double> y3;
+  std::vector<double> dwn_cap;
+  std::vector<float> down_cap;
+  std::vector<double> elmore;
+};
+
+void RCTree::makeAdjacency()
+{
+  const int node_count = nodeCount();
+  adj_begin.assign(node_count + 1, 0);
+  for (const Res& res : resistors) {
+    if (res.node1 != res.node2) {
+      adj_begin[res.node1 + 1]++;
+      adj_begin[res.node2 + 1]++;
+    }
+  }
+  for (int i = 0; i < node_count; i++) {
+    adj_begin[i + 1] += adj_begin[i];
+  }
+  adj.resize(adj_begin[node_count]);
+  adj_fill.assign(adj_begin.begin(), adj_begin.end() - 1);
+  for (int i = 0; i < static_cast<int>(resistors.size()); i++) {
+    const Res& res = resistors[i];
+    if (res.node1 != res.node2) {
+      adj[adj_fill[res.node1]++] = i;
+      adj[adj_fill[res.node2]++] = i;
+    }
+  }
+}
+
+// Returns false if there is a resistor loop.
+bool RCTree::findOrder(const int root)
+{
+  constexpr int kNotVisited = -2;
+  parent_res.assign(nodeCount(), kNotVisited);
+  parent_res[root] = -1;
+  order.clear();
+  order.push_back(root);
+  for (size_t i = 0; i < order.size(); i++) {
+    const int node = order[i];
+    for (int j = adj_begin[node]; j < adj_begin[node + 1]; j++) {
+      const int r = adj[j];
+      if (r != parent_res[node]) {
+        const Res& res = resistors[r];
+        const int onode = res.node1 == node ? res.node2 : res.node1;
+        if (parent_res[onode] != kNotVisited) {
+          return false;
+        }
+        parent_res[onode] = r;
+        order.push_back(onode);
+      }
+    }
+  }
+  return true;
+}
+
+// The arithmetic of sta::ReduceToPi::reducePiDfs() and
+// sta::ReduceToPiElmore::reduceElmoreDfs() with the operations on each value
+// in the same order and precision, so that the results are identical.
+void RCTree::reduce(const std::vector<float>& pin_caps,
+                    float& c2,
+                    float& rpi,
+                    float& c1)
+{
+  for (size_t i = order.size(); i-- > 0;) {
+    const int node = order[i];
+    double cap = static_cast<double>(wire_caps[node]);
+    if (node >= steiner_count) {
+      cap += static_cast<double>(pin_caps[node - steiner_count]);
+    }
+    double y1_sum = cap;
+    double y2_sum = 0.0;
+    double y3_sum = 0.0;
+    for (int j = adj_begin[node]; j < adj_begin[node + 1]; j++) {
+      const int res_index = adj[j];
+      if (res_index != parent_res[node]) {
+        const Res& res = resistors[res_index];
+        const int onode = res.node1 == node ? res.node2 : res.node1;
+        const double r = res_values[res_index];
+        const double yd1 = y1[onode];
+        const double yd2 = y2[onode];
+        const double yd3 = y3[onode];
+        y1_sum += yd1;
+        y2_sum += yd2 - r * yd1 * yd1;
+        y3_sum += yd3 - 2 * r * yd1 * yd2 + r * r * yd1 * yd1 * yd1;
+        cap += dwn_cap[onode];
+      }
+    }
+    y1[node] = y1_sum;
+    y2[node] = y2_sum;
+    y3[node] = y3_sum;
+    dwn_cap[node] = cap;
+    down_cap[node] = cap;
+  }
+
+  const int root = order[0];
+  const double root_y1 = y1[root];
+  const double root_y2 = y2[root];
+  const double root_y3 = y3[root];
+  if (root_y2 == 0.0 || root_y3 == 0.0) {
+    // Capacitive load.
+    c1 = root_y1;
+    c2 = 0.0;
+    rpi = 0.0;
+  } else {
+    c1 = root_y2 * root_y2 / root_y3;
+    c2 = root_y1 - root_y2 * root_y2 / root_y3;
+    rpi = -root_y3 * root_y3 / (root_y2 * root_y2 * root_y2);
+  }
+
+  elmore[root] = 0.0;
+  for (size_t i = 1; i < order.size(); i++) {
+    const int node = order[i];
+    const Res& res = resistors[parent_res[node]];
+    const int parent = res.node1 == node ? res.node2 : res.node1;
+    const float r = res_values[parent_res[node]];
+    elmore[node] = elmore[parent] + r * down_cap[node];
+  }
+}
+
+}  // namespace
+
+// Make the reduced parasitics that estimateWireParasiticSteiner() makes by
+// building a parasitic network for each scene and reducing it for each driver,
+// min/max and rise/fall. The network has the same topology every time, so this
+// builds it once in arrays and only finds the values each time.
+// Returns false, without changing anything, if the net has to be estimated
+// with a parasitic network.
+bool EstimateParasitics::estimateReducedParasitic(
+    const sta::Pin* drvr_pin,
+    const sta::Net* net,
+    const sta::ArcDelayCalc* arc_delay_calc)
+{
+  // These delay calculators reduce to a pi model with elmore delays.
+  if ((arc_delay_calc->name() != "dmp_ceff_elmore"
+       && arc_delay_calc->name() != "lumped_cap")
+      || logger_->debugCheck(EST, "estimate_parasitics", 1)
+      || logger_->debugCheck(EST, "steiner", 1)
+      || debug_->check("parasitic_reduce", 1)) {
+    return false;
+  }
+  for (const sta::Scene* scene : sta_->scenes()) {
+    if (scene->parasitics(min_) != scene->parasitics(max_)) {
+      return false;
+    }
+  }
+
+  // The Steiner tree, as in makeSteinerTree().
+  static thread_local RCTree rc;
+  rc.clear();
+  odb::dbNet* db_net = db_network_->findFlatDbNet(drvr_pin);
+  std::vector<PinLoc>& pinlocs = rc.pinlocs;
+  connectedPins(db_network_->dbToSta(db_net), network_, db_network_, pinlocs);
+  std::sort(pinlocs.begin(),
+            pinlocs.end(),
+            [](const PinLoc& pin1, const PinLoc& pin2) {
+              return pin1.loc.getX() < pin2.loc.getX()
+                     || (pin1.loc.getX() == pin2.loc.getX()
+                         && pin1.loc.getY() < pin2.loc.getY());
+            });
+  const int pin_count = pinlocs.size();
+  if (pin_count < 2) {
+    return true;
+  }
+  int drvr_idx = 0;
+  for (int i = 0; i < pin_count; i++) {
+    const PinLoc& pinloc = pinlocs[i];
+    if (pinloc.pin == drvr_pin) {
+      drvr_idx = i;
+    }
+    rc.x.push_back(pinloc.loc.x());
+    rc.y.push_back(pinloc.loc.y());
+    if (!db_network_->isPlaced(pinloc.pin)) {
+      return true;
+    }
+  }
+  const stt::Tree tree
+      = stt_builder_->makeSteinerTree(db_net, rc.x, rc.y, drvr_idx);
+
+  // The RC tree.
+  const bool is_clk = global_router_->isNonLeafClock(db_network_->staToDb(net));
+  const int branch_count = tree.branchCount();
+  rc.steiner_count = branch_count;
+  rc.connected.assign(pin_count, false);
+  const auto& layers
+      = resolveWireRC(is_clk ? &WireRC::clk_layers : &WireRC::signal_layers);
+  odb::dbTechLayer* tree_layer = layers.empty() ? nullptr : layers[0];
+  const bool use_via_layers = tree_layer != nullptr && !layer_res_.empty();
+  auto connect_pins = [&](const int pt) {
+    if (pt >= tree.deg) {
+      return;
+    }
+    const odb::Point loc(tree.branch[pt].x, tree.branch[pt].y);
+    auto itr = std::lower_bound(pinlocs.begin(),
+                                pinlocs.end(),
+                                loc,
+                                [](const PinLoc& pin, const odb::Point& pt) {
+                                  return pin.loc.getX() < pt.getX()
+                                         || (pin.loc.getX() == pt.getX()
+                                             && pin.loc.getY() < pt.getY());
+                                });
+    for (; itr != pinlocs.end() && itr->loc == loc; itr++) {
+      const int pin_index = itr - pinlocs.begin();
+      if (!rc.connected[pin_index]) {
+        rc.connected[pin_index] = true;
+        rc.connect(pt, rc.pinNode(pin_index), RCTree::ResType::kVia);
+        odb::dbTechLayer* pin_layer
+            = use_via_layers ? getPinLayer(itr->pin) : nullptr;
+        auto via = std::ranges::find(rc.via_layers, pin_layer);
+        rc.resistors.back().via = via - rc.via_layers.begin();
+        if (via == rc.via_layers.end()) {
+          rc.via_layers.push_back(pin_layer);
+        }
+      }
+    }
+  };
+  for (int i = 0; i < branch_count; i++) {
+    const stt::Branch& pt1 = tree.branch[i];
+    const stt::Branch& pt2 = tree.branch[pt1.n];
+    const int dx_dbu = std::abs(pt1.x - pt2.x);
+    const int dy_dbu = std::abs(pt1.y - pt2.y);
+    const int wire_length_dbu = dx_dbu + dy_dbu;
+    if (wire_length_dbu) {
+      rc.connect(i, pt1.n, RCTree::ResType::kWire);
+      RCTree::Res& res = rc.resistors.back();
+      res.dx = dbuToMeters(dx_dbu) / dbuToMeters(wire_length_dbu);
+      res.dy = dbuToMeters(dy_dbu) / dbuToMeters(wire_length_dbu);
+      res.length = dbuToMeters(wire_length_dbu);
+    } else {
+      rc.connect(i, pt1.n, RCTree::ResType::kSmall);
+    }
+    connect_pins(i);
+    connect_pins(pt1.n);
+  }
+
+  // Pins that are too far apart in the layer stack for a via resistance are
+  // not connected.
+  auto via_resistance
+      = [&](odb::dbTechLayer* pin_layer, sta::Scene* scene) -> double {
+    return use_via_layers ? viaStackResistance(pin_layer, tree_layer, scene)
+                          : std::max(computeAverageCutResistance(scene), 1e-3);
+  };
+  for (odb::dbTechLayer* pin_layer : rc.via_layers) {
+    if (via_resistance(pin_layer, sta_->scenes().front()) <= 0.0) {
+      return false;
+    }
+  }
+
+  rc.makeAdjacency();
+  static thread_local std::vector<int> drvr_nodes;
+  drvr_nodes.clear();
+  for (int i = 0; i < pin_count; i++) {
+    if (rc.connected[i] && network_->isDriver(pinlocs[i].pin)) {
+      if (!rc.findOrder(rc.pinNode(i))) {
+        return false;
+      }
+      drvr_nodes.push_back(rc.pinNode(i));
+    }
+  }
+
+  // Reduce resistance if the net has NDR with increased width
+  bool has_ndr = false;
+  float ndr_ratio = 1.0;
+  if (odb::dbTechNonDefaultRule* ndr
+      = db_network_->staToDb(net)->getNonDefaultRule()) {
+    std::vector<odb::dbTechLayerRule*> layer_rules;
+    ndr->getLayerRules(layer_rules);
+    ndr_ratio = (float) layer_rules.at(0)->getWidth()
+                / layer_rules.at(0)->getLayer()->getWidth();
+    has_ndr = true;
+  }
+
+  const int node_count = rc.nodeCount();
+  for (auto* values : {&rc.y1, &rc.y2, &rc.y3, &rc.dwn_cap, &rc.elmore}) {
+    values->resize(node_count);
+  }
+  rc.down_cap.resize(node_count);
+  rc.res_values.resize(rc.resistors.size());
+  static thread_local std::vector<double> via_res;
+  static thread_local std::array<std::vector<float>, RCTree::kLaneCount>
+      lane_caps;
+  for (sta::Scene* scene : sta_->scenes()) {
+    Parasitics* parasitics = scene->parasitics(max_);
+    // Leave the same empty network as estimateWireParasiticSteiner().
+    if (parasitics->findParasiticNetwork(net) == nullptr) {
+      parasitics->makeParasiticNetwork(net, false);
+    }
+    parasitics->deleteParasiticNetwork(net);
+
+    const double h_cap = is_clk ? wireClkHCapacitance(scene)
+                                : wireSignalHCapacitance(scene);
+    const double v_cap = is_clk ? wireClkVCapacitance(scene)
+                                : wireSignalVCapacitance(scene);
+    const double h_res
+        = is_clk ? wireClkHResistance(scene) : wireSignalHResistance(scene);
+    const double v_res
+        = is_clk ? wireClkVResistance(scene) : wireSignalVResistance(scene);
+    via_res.clear();
+    for (odb::dbTechLayer* pin_layer : rc.via_layers) {
+      via_res.push_back(via_resistance(pin_layer, scene));
+    }
+    rc.wire_caps.assign(node_count, 0.0F);
+    for (size_t i = 0; i < rc.resistors.size(); i++) {
+      const RCTree::Res& res = rc.resistors[i];
+      switch (res.type) {
+        case RCTree::ResType::kWire: {
+          const double wire_cap = res.dx * h_cap + res.dy * v_cap;
+          const double wire_res = res.dx * h_res + res.dy * v_res;
+          const double cap = res.length * wire_cap;
+          double value = res.length * wire_res;
+          if (has_ndr) {
+            value /= ndr_ratio;
+          }
+          const float end_cap = cap / 2.0;
+          rc.wire_caps[res.node1] += end_cap;
+          rc.wire_caps[res.node2] += end_cap;
+          rc.res_values[i] = value;
+          break;
+        }
+        case RCTree::ResType::kSmall:
+          rc.res_values[i] = 1.0e-3;
+          break;
+        case RCTree::ResType::kVia:
+          rc.res_values[i] = via_res[res.via];
+          break;
+      }
+    }
+
+    const sta::Sdc* sdc = scene->sdc();
+    for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+      for (const sta::MinMax* min_max : sta::MinMax::range()) {
+        std::vector<float>& caps
+            = lane_caps[rf->index() * sta::MinMax::index_count
+                        + min_max->index()];
+        caps.assign(pin_count, 0.0F);
+        for (int i = 0; i < pin_count; i++) {
+          // As sta::ReduceToPi::pinCapacitance().
+          const sta::Pin* pin = pinlocs[i].pin;
+          sta::Port* port = network_->port(pin);
+          if (network_->libertyPort(port)) {
+            caps[i] = sdc->pinCapacitance(pin, rf, scene, min_max);
+          } else if (network_->isTopLevelPort(pin)) {
+            caps[i] = sdc->portExtCap(port, rf, min_max);
+          }
+        }
+      }
+    }
+
+    for (const int drvr_node : drvr_nodes) {
+      const sta::Pin* drvr = pinlocs[drvr_node - rc.steiner_count].pin;
+      rc.findOrder(drvr_node);
+      const std::vector<float>* reduced_caps = nullptr;
+      float c2 = 0.0;
+      float rpi = 0.0;
+      float c1 = 0.0;
+      for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+        for (const sta::MinMax* min_max : sta::MinMax::range()) {
+          const std::vector<float>& caps
+              = lane_caps[rf->index() * sta::MinMax::index_count
+                          + min_max->index()];
+          // The capacitances are often the same as for the previous one.
+          if (reduced_caps == nullptr || caps != *reduced_caps) {
+            rc.reduce(caps, c2, rpi, c1);
+            reduced_caps = &caps;
+          }
+          Parasitic* pi_elmore
+              = parasitics->makePiElmore(drvr, rf, min_max, c2, rpi, c1);
+          parasitics->setIsReducedParasiticNetwork(pi_elmore, true);
+          for (const int node : rc.order) {
+            if (node != drvr_node && node >= rc.steiner_count) {
+              const sta::Pin* pin = pinlocs[node - rc.steiner_count].pin;
+              if (network_->isLoad(pin)) {
+                parasitics->setElmore(pi_elmore, pin, rc.elmore[node]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 void EstimateParasitics::estimateWireParasiticSteiner(
     const sta::Pin* drvr_pin,
     const sta::Net* net,
@@ -1260,6 +1728,10 @@ void EstimateParasitics::estimateWireParasiticSteiner(
     sta::ArcDelayCalc* arc_delay_calc)
 {
   if (isSkipPin(drvr_pin)) {
+    return;
+  }
+  if (spef_writer == nullptr
+      && estimateReducedParasitic(drvr_pin, net, arc_delay_calc)) {
     return;
   }
   SteinerTree* tree = makeSteinerTree(drvr_pin);
@@ -1509,15 +1981,24 @@ void EstimateParasitics::insertViaResistances(odb::dbTechLayer* pin_layer,
                                               size_t& resistor_id,
                                               sta::Scene* corner)
 {
+  const double res = viaStackResistance(pin_layer, tree_layer, corner);
+  if (res > 0.0) {
+    parasitics->makeResistor(parasitic, resistor_id++, res, pin_node, node);
+  }
+}
+
+// Equivalent series resistance of the vias between a pin and the wires, or zero
+// if there are none.
+double EstimateParasitics::viaStackResistance(odb::dbTechLayer* pin_layer,
+                                              odb::dbTechLayer* tree_layer,
+                                              sta::Scene* scene)
+{
   constexpr double kMinViaResistance = 1.0e-3;
   const int pin_layer_idx = pin_layer->getNumber();
   const int tree_layer_idx = tree_layer->getNumber();
   if (pin_layer_idx == tree_layer_idx) {
-    // Add a small resistor between the pin node and tree node to keep
-    // connectivity.
-    parasitics->makeResistor(
-        parasitic, resistor_id++, kMinViaResistance, pin_node, node);
-    return;
+    // Keep the connectivity.
+    return kMinViaResistance;
   }
 
   const bool pin_is_below = (pin_layer_idx < tree_layer_idx);
@@ -1525,15 +2006,12 @@ void EstimateParasitics::insertViaResistances(odb::dbTechLayer* pin_layer,
   odb::dbTechLayer* upper_layer = pin_is_below ? tree_layer : pin_layer;
 
   if (std::abs(pin_layer_idx - tree_layer_idx) == 2) {
-    // Directly connect pin node and tree node if they are one cut layer apart.
     double res = 0.0;
     double cap = 0.0;
     if (odb::dbTechLayer* cut_layer = lower_layer->getUpperLayer()) {
-      layerRC(cut_layer, corner, res, cap);
+      layerRC(cut_layer, scene, res, cap);
     }
-    const double cut_res = std::max(res, kMinViaResistance);
-    parasitics->makeResistor(parasitic, resistor_id++, cut_res, pin_node, node);
-    return;
+    return std::max(res, kMinViaResistance);
   }
 
   double total_res = 0.0;
@@ -1545,13 +2023,10 @@ void EstimateParasitics::insertViaResistances(odb::dbTechLayer* pin_layer,
     }
     double res = 0.0;
     double cap = 0.0;
-    layerRC(layer, corner, res, cap);
+    layerRC(layer, scene, res, cap);
     total_res += std::max(res, kMinViaResistance);
   }
-  if (total_res > 0.0) {
-    parasitics->makeResistor(
-        parasitic, resistor_id++, total_res, pin_node, node);
-  }
+  return total_res;
 }
 
 void EstimateParasitics::net2Pins(const sta::Net* net,
@@ -1798,12 +2273,6 @@ void EstimateParasitics::eraseParasitics(const sta::Net* net)
   observer_estimated_nets_.erase(net);
   deferred_ideal_clock_nets_.erase(net);
 }
-
-static void connectedPins(const sta::Net* net,
-                          sta::Network* network,
-                          sta::dbNetwork* db_network,
-                          // Return value.
-                          std::vector<PinLoc>& pins);
 
 static void connectedPins(const sta::Net* net,
                           sta::Network* network,

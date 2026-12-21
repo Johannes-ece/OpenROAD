@@ -322,6 +322,12 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
                                     const sta::Net* net,
                                     sta::SpefWriter* spef_writer,
                                     sta::ArcDelayCalc* arc_delay_calc);
+  bool estimateReducedParasitic(const sta::Pin* drvr_pin,
+                                const sta::Net* net,
+                                const sta::ArcDelayCalc* arc_delay_calc);
+  double viaStackResistance(odb::dbTechLayer* pin_layer,
+                            odb::dbTechLayer* tree_layer,
+                            sta::Scene* scene);
   void makePadParasitic(const sta::Net* net,
                         sta::SpefWriter* spef_writer,
                         sta::ArcDelayCalc* arc_delay_calc);
