@@ -29,21 +29,6 @@ namespace grt {
 using utl::GRT;
 using utl::Timer;
 
-static int parent_index(int i)
-{
-  return (i - 1) / 2;
-}
-
-static int left_index(int i)
-{
-  return 2 * i + 1;
-}
-
-static int right_index(int i)
-{
-  return 2 * i + 2;
-}
-
 void FastRouteCore::checkAndFixEmbeddedTree(const int net_id)
 {
   const auto& treeedges = sttrees_[net_id].edges;
@@ -417,83 +402,76 @@ void FastRouteCore::convertToMazeroute()
   check2DEdgesUsage();
 }
 
-// non recursive version of heapify
-static void heapify(std::vector<double*>& array)
+void Maze2DScratch::resize(const int x_grid,
+                           const int y_grid,
+                           const double unreached)
 {
-  bool stop = false;
-  const int heapSize = array.size();
-  int i = 0;
-
-  double* tmp = array[i];
-  do {
-    const int l = left_index(i);
-    const int r = right_index(i);
-
-    int smallest;
-    if (l < heapSize && *(array[l]) < *tmp) {
-      smallest = l;
-      if (r < heapSize && *(array[r]) < *(array[l])) {
-        smallest = r;
-      }
-    } else {
-      smallest = i;
-      if (r < heapSize && *(array[r]) < *tmp) {
-        smallest = r;
-      }
-    }
-    if (smallest != i) {
-      array[i] = array[smallest];
-      i = smallest;
-    } else {
-      array[i] = tmp;
-      stop = true;
-    }
-  } while (!stop);
-}
-
-static void updateHeap(std::vector<double*>& array, int i)
-{
-  double* tmpi = array[i];
-  while (i > 0 && *(array[parent_index(i)]) > *tmpi) {
-    const int parent = parent_index(i);
-    array[i] = array[parent];
-    i = parent;
+  if (x_grid == this->x_grid && y_grid == this->y_grid
+      && unreached == this->unreached && !searching) {
+    return;
   }
-  array[i] = tmpi;
+  this->x_grid = x_grid;
+  this->y_grid = y_grid;
+  this->unreached = unreached;
+  searching = false;
+  stride = x_grid + 2;
+  cells.assign(static_cast<size_t>(stride) * (y_grid + 2), Cell{});
+  for (int y = -1; y <= y_grid; y++) {
+    for (int x = -1; x <= x_grid; x++) {
+      Cell& cell = cells[index(x, y)];
+      cell.dist = unreached;
+      cell.x = x;
+      cell.y = y;
+    }
+  }
+  tiles_x = ((x_grid - 1) >> kTileShift) + 1;
+  tile_loaded.assign(
+      static_cast<size_t>(tiles_x) * (((y_grid - 1) >> kTileShift) + 1), 0);
+  touched.clear();
+  heap.resize(cells.size());
+  heap.clear();
 }
 
-// remove the entry with minimum distance from Priority queue
-static void removeMin(std::vector<double*>& array)
+void Maze2DScratch::fence(const int x1,
+                          const int x2,
+                          const int y1,
+                          const int y2,
+                          const double dist)
 {
-  array[0] = array.back();
-  heapify(array);
-  array.pop_back();
+  for (int x = x1; x <= x2; x++) {
+    cells[index(x, y1 - 1)].dist = dist;
+    cells[index(x, y2 + 1)].dist = dist;
+  }
+  for (int y = y1; y <= y2; y++) {
+    cells[index(x1 - 1, y)].dist = dist;
+    cells[index(x2 + 1, y)].dist = dist;
+  }
 }
 
-// ripup a tree edge according to its ripup type and Z-route it
-// put all the nodes in the subtree t1 and t2 into src_heap and dest_heap
+void Maze2DScratch::reset()
+{
+  for (const int idx : touched) {
+    cells[idx].dist = unreached;
+    cells[idx].flags = 0;
+  }
+  touched.clear();
+  heap.clear();
+}
+
+// Seeds the 2D maze search of an edge with the grids of the two subtrees that
+// removing the edge leaves. The grids of the subtree of n1 are the sources of
+// the search and enter its heap at distance zero; those of the subtree of n2
+// are its destinations. Only the grids inside the region are seeded.
 // netID     - the ID for the net
 // edgeID    - the ID for the tree edge to route
-// d1        - the distance of any grid from the source subtree t1
-// d2        - the distance of any grid from the destination subtree t2
-// src_heap  - the heap storing the addresses for d1
-// dest_heap - the heap storing the addresses for d2
-void FastRouteCore::setupHeap(const int netID,
-                              const int edgeID,
-                              std::vector<double*>& src_heap,
-                              std::vector<double*>& dest_heap,
-                              multi_array<double, 2>& d1,
-                              multi_array<double, 2>& d2,
-                              const int regionX1,
-                              const int regionX2,
-                              const int regionY1,
-                              const int regionY2)
+void FastRouteCore::setupMaze2D(const int netID,
+                                const int edgeID,
+                                const int regionX1,
+                                const int regionX2,
+                                const int regionY1,
+                                const int regionY2)
 {
-  for (int i = regionY1; i <= regionY2; i++) {
-    for (int j = regionX1; j <= regionX2; j++) {
-      in_region_[i][j] = true;
-    }
-  }
+  Maze2DScratch& maze = maze_2d_scratch_;
 
   const auto& treeedges = sttrees_[netID].edges;
   const auto& treenodes = sttrees_[netID].nodes;
@@ -501,47 +479,29 @@ void FastRouteCore::setupHeap(const int netID,
 
   const int n1 = treeedges[edgeID].n1;
   const int n2 = treeedges[edgeID].n2;
-  const int x1 = treenodes[n1].x;
-  const int y1 = treenodes[n1].y;
-  const int x2 = treenodes[n2].x;
-  const int y2 = treenodes[n2].y;
 
-  src_heap.clear();
-  dest_heap.clear();
+  maze.addSource(maze.index(treenodes[n1].x, treenodes[n1].y));
+  if (num_terminals == 2) {  // 2-pin net
+    maze.addDest(maze.index(treenodes[n2].x, treenodes[n2].y));
+    return;
+  }
 
-  if (num_terminals == 2)  // 2-pin net
-  {
-    d1[y1][x1] = 0;
-    src_heap.push_back(&d1[y1][x1]);
-    d2[y2][x2] = 0;
-    dest_heap.push_back(&d2[y2][x2]);
-  } else {  // net with more than 2 pins
-    const int numNodes = sttrees_[netID].num_nodes();
+  const int numNodes = sttrees_[netID].num_nodes();
+  visited_2D_.assign(numNodes, false);
+  queue_2D_.resize(numNodes);
+  auto& visited = visited_2D_;
+  auto& queue = queue_2D_;
 
-    visited_2D_.assign(numNodes, false);
-    queue_2D_.resize(numNodes);
-    auto& visited = visited_2D_;
-    auto& queue = queue_2D_;
-
-    // find all the grids on tree edges in subtree t1 (connecting to n1) and put
-    // them into src_heap
+  // Walks the subtree of `root`, on the other side of the edge than `other`,
+  // calling `add` on each grid of its edges inside the region.
+  auto walkSubtree = [&](const int root, const int other, auto add) {
     int queuehead = 0;
     int queuetail = 0;
+    visited[root] = true;
+    queue[queuetail++] = root;
 
-    // add n1 into src_heap
-    d1[y1][x1] = 0;
-    src_heap.push_back(&d1[y1][x1]);
-    visited[n1] = true;
-
-    // add n1 into the queue
-    queue[queuetail] = n1;
-    queuetail++;
-
-    // loop to find all the edges in subtree t1
     while (queuetail > queuehead) {
-      // get cur node from the queuehead
-      const int cur = queue[queuehead];
-      queuehead++;
+      const int cur = queue[queuehead++];
       visited[cur] = true;
 
       const int nbrcnt = treenodes[cur].nbr_count;
@@ -549,125 +509,217 @@ void FastRouteCore::setupHeap(const int netID,
         const int nbr = treenodes[cur].nbr[i];
         const int edge = treenodes[cur].edge[i];
 
-        if (nbr == n2) {
+        if (nbr == other || visited[nbr]) {
           continue;
         }
 
-        if (visited[nbr]) {
-          continue;
-        }
-
-        // put all the grids on the two adjacent tree edges into src_heap
         if (treeedges[edge].route.routelen > 0) {  // not a degraded edge
-          // put nbr into src_heap if in enlarged region
-          const TreeNode& nbr_node = treenodes[nbr];
-          if (in_region_[nbr_node.y][nbr_node.x]) {
-            const int nbrX = nbr_node.x;
-            const int nbrY = nbr_node.y;
-            d1[nbrY][nbrX] = 0;
-            src_heap.push_back(&d1[nbrY][nbrX]);
-            corr_edge_[nbrY][nbrX] = edge;
-          }
-          const Route* route = &(treeedges[edge].route);
-          if (route->type != RouteType::MazeRoute) {
+          const auto addGrid = [&](const int x, const int y) {
+            if (x >= regionX1 && x <= regionX2 && y >= regionY1
+                && y <= regionY2) {
+              add(maze.index(x, y));
+              corr_edge_[y][x] = edge;
+            }
+          };
+          addGrid(treenodes[nbr].x, treenodes[nbr].y);
+
+          const Route& route = treeedges[edge].route;
+          if (route.type != RouteType::MazeRoute) {
             logger_->error(GRT, 125, "Setup heap: not maze routing.");
           }
-
-          // don't put edge_n1 and edge_n2 into src_heap
-          for (int j = 1; j < route->routelen; j++) {
-            const int x_grid = route->grids[j].x;
-            const int y_grid = route->grids[j].y;
-
-            if (in_region_[y_grid][x_grid]) {
-              d1[y_grid][x_grid] = 0;
-              src_heap.push_back(&d1[y_grid][x_grid]);
-              corr_edge_[y_grid][x_grid] = edge;
-            }
+          // the first and the last grid are those of the nodes
+          const GPoint3D* const grids = route.grids.data();
+          for (int j = 1; j < route.routelen; j++) {
+            addGrid(grids[j].x, grids[j].y);
           }
-        }  // if not a degraded edge (len>0)
-
-        // add the neighbor of cur node into queue
-        queue[queuetail] = nbr;
-        queuetail++;
-      }  // loop i (3 neighbors for cur node)
-    }  // while queue is not empty
-
-    // find all the grids on subtree t2 (connect to n2) and put them into
-    // dest_heap find all the grids on tree edges in subtree t2 (connecting to
-    // n2) and put them into dest_heap
-    queuehead = 0;
-    queuetail = 0;
-
-    // add n2 into dest_heap
-    d2[y2][x2] = 0;
-    dest_heap.push_back(&d2[y2][x2]);
-    visited[n2] = true;
-
-    // add n2 into the queue
-    queue[queuetail] = n2;
-    queuetail++;
-
-    // loop to find all the edges in subtree t2
-    while (queuetail > queuehead) {
-      // get cur node form queuehead
-      const int cur = queue[queuehead];
-      visited[cur] = true;
-      queuehead++;
-
-      const int nbrcnt = treenodes[cur].nbr_count;
-      for (int i = 0; i < nbrcnt; i++) {
-        const int nbr = treenodes[cur].nbr[i];
-        const int edge = treenodes[cur].edge[i];
-
-        if (nbr == n1) {
-          continue;
         }
 
-        if (visited[nbr]) {
-          continue;
-        }
+        queue[queuetail++] = nbr;
+      }
+    }
+  };
 
-        // put all the grids on the two adjacent tree edges into dest_heap
-        if (treeedges[edge].route.routelen > 0) {  // not a degraded edge
-          // put nbr into dest_heap
-          const TreeNode& nbr_node = treenodes[nbr];
-          if (in_region_[nbr_node.y][nbr_node.x]) {
-            const int nbrX = nbr_node.x;
-            const int nbrY = nbr_node.y;
-            d2[nbrY][nbrX] = 0;
-            dest_heap.push_back(&d2[nbrY][nbrX]);
-            corr_edge_[nbrY][nbrX] = edge;
-          }
+  walkSubtree(n1, n2, [&maze](const int idx) { maze.addSource(idx); });
+  maze.addDest(maze.index(treenodes[n2].x, treenodes[n2].y));
+  walkSubtree(n2, n1, [&maze](const int idx) { maze.addDest(idx); });
+}
 
-          const Route* route = &(treeedges[edge].route);
-          if (route->type != RouteType::MazeRoute) {
-            logger_->error(GRT, 201, "Setup heap: not maze routing.");
-          }
+void FastRouteCore::updateMaze2DCostH(const int x,
+                                      const int y,
+                                      const int L,
+                                      const CostParams& cost_params)
+{
+  maze_2d_scratch_.cells[maze_2d_scratch_.index(x, y)].cost_h
+      = getCost(graph2d_.getUsageRedH(x, y) + L * graph2d_.getLastUsageH(x, y),
+                true,
+                cost_params);
+}
 
-          // don't put edge_n1 and edge_n2 into dest_heap
-          for (int j = 1; j < route->routelen; j++) {
-            const int x_grid = route->grids[j].x;
-            const int y_grid = route->grids[j].y;
-            if (in_region_[y_grid][x_grid]) {
-              d2[y_grid][x_grid] = 0;
-              dest_heap.push_back(&d2[y_grid][x_grid]);
-              corr_edge_[y_grid][x_grid] = edge;
-            }
-          }
-        }  // if the edge is not degraded (len>0)
+void FastRouteCore::updateMaze2DCostV(const int x,
+                                      const int y,
+                                      const int L,
+                                      const CostParams& cost_params)
+{
+  maze_2d_scratch_.cells[maze_2d_scratch_.index(x, y)].cost_v
+      = getCost(graph2d_.getUsageRedV(x, y) + L * graph2d_.getLastUsageV(x, y),
+                false,
+                cost_params);
+}
 
-        // add the neighbor of cur node into queue
-        queue[queuetail] = nbr;
-        queuetail++;
-      }  // loop i (3 neigbors for cur node)
-    }  // while queue is not empty
-  }  // net with more than two pins
-
-  for (int i = regionY1; i <= regionY2; i++) {
-    for (int j = regionX1; j <= regionX2; j++) {
-      in_region_[i][j] = false;
+void FastRouteCore::updateMaze2DCosts(const std::vector<GPoint3D>& grids,
+                                      const int L,
+                                      const CostParams& cost_params)
+{
+  for (size_t i = 0; i + 1 < grids.size(); i++) {
+    const GPoint3D& a = grids[i];
+    const GPoint3D& b = grids[i + 1];
+    if (a.x == b.x) {
+      const int y = std::min(a.y, b.y);
+      if (y < y_grid_ - 1) {
+        updateMaze2DCostV(a.x, y, L, cost_params);
+      }
+    } else {
+      updateMaze2DCostH(std::min(a.x, b.x), a.y, L, cost_params);
     }
   }
+}
+
+// Computes the edge costs of the tiles of the region that no edge used yet
+// since the costs were last invalidated. Later usage changes update them in
+// place (see updateMaze2DCosts).
+void FastRouteCore::loadMaze2DCosts(const int regionX1,
+                                    const int regionX2,
+                                    const int regionY1,
+                                    const int regionY2,
+                                    const int L,
+                                    const CostParams& cost_params)
+{
+  Maze2DScratch& maze = maze_2d_scratch_;
+  constexpr int kShift = Maze2DScratch::kTileShift;
+  constexpr int kSize = 1 << kShift;
+  for (int ty = regionY1 >> kShift; ty <= regionY2 >> kShift; ty++) {
+    for (int tx = regionX1 >> kShift; tx <= regionX2 >> kShift; tx++) {
+      uint8_t& loaded = maze.tile_loaded[ty * maze.tiles_x + tx];
+      if (loaded) {
+        continue;
+      }
+      loaded = true;
+      const int x_end = std::min((tx + 1) * kSize, x_grid_);
+      const int y_end = std::min((ty + 1) * kSize, y_grid_);
+      for (int y = ty * kSize; y < y_end; y++) {
+        for (int x = tx * kSize; x < x_end; x++) {
+          if (x < x_grid_ - 1) {
+            updateMaze2DCostH(x, y, L, cost_params);
+          }
+          if (y < y_grid_ - 1) {
+            updateMaze2DCostV(x, y, L, cost_params);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Expands the search from the sources until the closest grid of the heap is a
+// destination, and returns its cell. `cost_h(idx)` and `cost_v(idx)` give the
+// cost of the edge from the cell to the next one in x and in y.
+//
+// The cells around the region hold a distance below any other, so that the
+// search never enters them and needs no bounds check.
+template <typename CostH, typename CostV>
+int FastRouteCore::searchMaze2D(const int regionX1,
+                                const int regionX2,
+                                const int regionY1,
+                                const int regionY2,
+                                const int via,
+                                CostH cost_h,
+                                CostV cost_v)
+{
+  using Cell = Maze2DScratch::Cell;
+  Maze2DScratch& maze = maze_2d_scratch_;
+  Cell* const cells = maze.cells.data();
+  const int stride = maze.stride;
+
+  // Lowers the distance of a neighbor. Its parent is the current cell, in the
+  // direction given by the flags.
+  const auto relax = [&](const int adj, const double dist, const uint8_t from) {
+    Cell& cell = cells[adj];
+    const double adj_dist = cell.dist;
+    if (adj_dist <= dist) {
+      return;
+    }
+    cell.dist = dist;
+    cell.flags = (cell.flags & Maze2DScratch::kDest) | from;
+    if (adj_dist >= BIG_INT) {  // not in the heap yet
+      maze.touched.push_back(adj);
+      maze.heap.insert(adj, dist);
+    } else {
+      maze.heap.decreaseKey(adj, dist);
+    }
+  };
+
+  int cur = maze.heap.topIdx();
+  while (!(cells[cur].flags & Maze2DScratch::kDest)) {
+    Cell& cell = cells[cur];
+    const double dist = cell.dist;
+    maze.heap.removeMin();
+
+    const double left_cost = cost_h(cur - 1);
+    const double right_cost = cost_h(cur);
+    const double bottom_cost = cost_v(cur - stride);
+    const double top_cost = cost_v(cur);
+
+    if (dist == 0) {  // a source: it has no parent, any direction is straight
+      relax(cur - 1, dist + left_cost, Maze2DScratch::kFromRight);
+      relax(cur + 1, dist + right_cost, Maze2DScratch::kFromLeft);
+      relax(cur - stride, dist + bottom_cost, Maze2DScratch::kFromTop);
+      relax(cur + stride, dist + top_cost, Maze2DScratch::kFromBottom);
+    } else if (cell.flags & Maze2DScratch::kVertical) {
+      // Turning into a horizontal edge costs a via, and makes the cell a hyper
+      // one when crossing it straight would cost less.
+      const int x = cell.x;
+      if (x > regionX1) {
+        if (x < regionX2 - 1
+            && static_cast<int>(cells[cur + 1].dist + right_cost)
+                   < dist + via) {
+          cell.flags |= Maze2DScratch::kHyperH;
+        }
+        relax(cur - 1, dist + left_cost + via, Maze2DScratch::kFromRight);
+      }
+      if (x < regionX2) {
+        if (x > regionX1 + 1
+            && static_cast<int>(cells[cur - 1].dist + left_cost) < dist + via) {
+          cell.flags |= Maze2DScratch::kHyperH;
+        }
+        relax(cur + 1, dist + right_cost + via, Maze2DScratch::kFromLeft);
+      }
+      relax(cur - stride, dist + bottom_cost, Maze2DScratch::kFromTop);
+      relax(cur + stride, dist + top_cost, Maze2DScratch::kFromBottom);
+    } else {
+      relax(cur - 1, dist + left_cost, Maze2DScratch::kFromRight);
+      relax(cur + 1, dist + right_cost, Maze2DScratch::kFromLeft);
+      const int y = cell.y;
+      if (y > regionY1) {
+        if (y < regionY2 - 1
+            && static_cast<int>(cells[cur + stride].dist + top_cost)
+                   < dist + via) {
+          cell.flags |= Maze2DScratch::kHyperV;
+        }
+        relax(cur - stride, dist + bottom_cost + via, Maze2DScratch::kFromTop);
+      }
+      if (y < regionY2) {
+        if (y > regionY1 + 1
+            && static_cast<int>(cells[cur - stride].dist + bottom_cost)
+                   < dist + via) {
+          cell.flags |= Maze2DScratch::kHyperV;
+        }
+        relax(cur + stride, dist + top_cost + via, Maze2DScratch::kFromBottom);
+      }
+    }
+
+    cur = maze.heap.topIdx();
+  }
+  return cur;
 }
 
 int FastRouteCore::copyGrids(const std::vector<TreeNode>& treenodes,
@@ -1235,124 +1287,11 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
     StNetOrder();
   }
 
-  auto& src_heap = src_heap_2D_;
-  auto& dest_heap = dest_heap_2D_;
-  auto& d1 = d1_2D_;
-  auto& d2 = d2_2D_;
-  auto& pop_heap2 = pop_heap2_2D_;
-
-  src_heap.clear();
-  dest_heap.clear();
-  // in_region_ and pop_heap2 are all false here: each edge clears the cells it
-  // sets, so a call costs what its nets need rather than a scan of the grid.
-
-  /**
-   * @brief Updates the cost of an adjacent grid if the new cost is lower,
-   * updating the heap accordingly. Also updates parent indexes if cost was
-   * updated. Throws an error if the position can't be found.
-   * */
-  auto updateAdjacent = [&](const int cur_x,
-                            const int cur_y,
-                            const int adj_x,
-                            const int adj_y,
-                            double cost,
-                            const int net_id) {
-    double adj_cost = d1[adj_y][adj_x];
-    if (adj_cost <= cost) {
-      return;
-    }
-
-    d1[adj_y][adj_x] = cost;
-
-    if (cur_x != adj_x) {
-      parent_x3_[adj_y][adj_x] = cur_x;
-      parent_y3_[adj_y][adj_x] = cur_y;
-      hv_[adj_y][adj_x] = false;
-    } else {
-      parent_x1_[adj_y][adj_x] = cur_x;
-      parent_y1_[adj_y][adj_x] = cur_y;
-      hv_[adj_y][adj_x] = true;
-    }
-
-    if (adj_cost >= BIG_INT) {  // neighbor has not been put into src_heap
-      src_heap.push_back(&d1[adj_y][adj_x]);
-      updateHeap(src_heap, src_heap.size() - 1);
-    } else if (adj_cost > cost) {  // neighbor has been put into src_heap
-                                   // but needs update
-      double* dtmp = &d1[adj_y][adj_x];
-      const auto it = std::ranges::find(src_heap, dtmp);
-      if (it != src_heap.end()) {
-        const int pos = it - src_heap.begin();
-        updateHeap(src_heap, pos);
-      } else {
-        logger_->error(
-            GRT,
-            607,
-            "Unable to update: position not found in 2D heap for net {}.",
-            nets_[net_id]->getName());
-      }
-    }
-  };
-
-  /**
-   * @brief Relaxes the cost for adjacent grids based on current grid's cost and
-   * edge usage. It optionally adds a via cost and checks for potential hyper
-   * edges, updating adjacent grids accordingly.
-   */
-  auto relaxAdjacent = [&](const int cur_x,
-                           const int cur_y,
-                           const int d_x,
-                           const int d_y,
-                           const bool add_via,
-                           const bool maybe_hyper,
-                           const int net_id) {
-    const bool is_horizontal = d_x != 0;
-    auto& hyper = is_horizontal ? hyper_h_ : hyper_v_;
-
-    const int p1_x = cur_x - (d_x == -1);
-    const int p1_y = cur_y - (d_y == -1);
-    const int p2_x = cur_x - (d_x == 1);
-    const int p2_y = cur_y - (d_y == 1);
-
-    auto usage_red
-        = is_horizontal ? &Graph2D::getUsageRedH : &Graph2D::getUsageRedV;
-    auto last_usage
-        = is_horizontal ? &Graph2D::getLastUsageH : &Graph2D::getLastUsageV;
-    const EdgeDirection direction
-        = is_horizontal ? EdgeDirection::Horizontal : EdgeDirection::Vertical;
-    FrNet* net = nets_[net_id];
-    const int pos1
-        = static_cast<int>(getUsageNDRAware(
-              net, p1_x, p1_y, direction, (graph2d_.*usage_red)(p1_x, p1_y)))
-          + L * (graph2d_.*last_usage)(p1_x, p1_y);
-
-    double cost1 = getCost(pos1, is_horizontal, cost_params);
-
-    double tmp = d1[cur_y][cur_x] + cost1;
-
-    if (add_via && d1[cur_y][cur_x] != 0) {
-      tmp += via;
-
-      if (maybe_hyper) {
-        const int pos2 = static_cast<int>(getUsageNDRAware(
-                             net,
-                             p2_x,
-                             p2_y,
-                             direction,
-                             (graph2d_.*usage_red)(p2_x, p2_y)))
-                         + L * (graph2d_.*last_usage)(p2_x, p2_y);
-
-        double cost2 = getCost(pos2, is_horizontal, cost_params);
-
-        const int tmp_cost = d1[cur_y - d_y][cur_x - d_x] + cost2;
-        if (tmp_cost < d1[cur_y][cur_x] + via) {
-          hyper[cur_y][cur_x] = true;
-        }
-      }
-    }
-
-    updateAdjacent(cur_x, cur_y, cur_x + d_x, cur_y + d_y, tmp, net_id);
-  };
+  Maze2DScratch& maze = maze_2d_scratch_;
+  maze.resize(x_grid_, y_grid_, BIG_INT);
+  maze.invalidateCosts();
+  // The cells are all unreached here: each edge clears those it reaches, so a
+  // call costs what its nets need rather than a scan of the grid.
 
   std::vector<OrderNetEdge> net_eo;
   net_eo.reserve(2ul * max_degree_);
@@ -1419,97 +1358,93 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
       const int regionY1 = std::max(ymin - enlarge_ + decrease, 0);
       const int regionY2 = std::min(ymax + enlarge_ - decrease, y_grid_ - 1);
 
-      // initialize d1[][] and d2[][] as BIG_INT
-      for (int i = regionY1; i <= regionY2; i++) {
-        for (int j = regionX1; j <= regionX2; j++) {
-          d1[i][j] = BIG_INT;
-          d2[i][j] = BIG_INT;
-          hyper_h_[i][j] = false;
-          hyper_v_[i][j] = false;
-        }
+      // The rip-up freed the edges of the route
+      updateMaze2DCosts(treeedge->route.grids, L, cost_params);
+      loadMaze2DCosts(
+          regionX1, regionX2, regionY1, regionY2, L, cost_params);
+
+      maze.searching = true;
+      maze.fence(regionX1, regionX2, regionY1, regionY2, -1.0);
+      setupMaze2D(netID, edgeID, regionX1, regionX2, regionY1, regionY2);
+
+      // find the shortest path from the source to the destination subtree
+      int cross;
+      FrNet* maze_net = nets_[netID];
+      if (maze_net->getEdgeCost() == 1) {
+        const Maze2DScratch::Cell* const cells = maze.cells.data();
+        cross = searchMaze2D(
+            regionX1,
+            regionX2,
+            regionY1,
+            regionY2,
+            via,
+            [cells](const int idx) { return cells[idx].cost_h; },
+            [cells](const int idx) { return cells[idx].cost_v; });
+      } else {
+        const Maze2DScratch::Cell* const cells = maze.cells.data();
+        cross = searchMaze2D(
+            regionX1,
+            regionX2,
+            regionY1,
+            regionY2,
+            via,
+            [&, cells](const int idx) {
+              const int x = cells[idx].x;
+              const int y = cells[idx].y;
+              if (x < 0 || x >= x_grid_ - 1) {
+                return 0.0;
+              }
+              return getCost(
+                  static_cast<int>(getUsageNDRAware(maze_net,
+                                                    x,
+                                                    y,
+                                                    EdgeDirection::Horizontal,
+                                                    graph2d_.getUsageRedH(x, y)))
+                      + L * graph2d_.getLastUsageH(x, y),
+                  true,
+                  cost_params);
+            },
+            [&, cells](const int idx) {
+              const int x = cells[idx].x;
+              const int y = cells[idx].y;
+              if (y < 0 || y >= y_grid_ - 1) {
+                return 0.0;
+              }
+              return getCost(
+                  static_cast<int>(getUsageNDRAware(maze_net,
+                                                    x,
+                                                    y,
+                                                    EdgeDirection::Vertical,
+                                                    graph2d_.getUsageRedV(x, y)))
+                      + L * graph2d_.getLastUsageV(x, y),
+                  false,
+                  cost_params);
+            });
       }
 
-      // setup src_heap, dest_heap and initialize d1[][] and d2[][] for all the
-      // grids on the two subtrees
-      setupHeap(netID,
-                edgeID,
-                src_heap,
-                dest_heap,
-                d1,
-                d2,
-                regionX1,
-                regionX2,
-                regionY1,
-                regionY2);
-
-      // while loop to find shortest path
-      int ind1 = (src_heap[0] - &d1[0][0]);
-      for (auto& dest : dest_heap) {
-        pop_heap2[dest - &d2[0][0]] = true;
-      }
-
-      // stop when the grid position been popped out from both src_heap and
-      // dest_heap
-      while (!pop_heap2[ind1]) {
-        // relax all the adjacent grids within the enlarged region for
-        // source subtree
-        const int curX = ind1 % x_range_;
-        const int curY = ind1 / x_range_;
-
-        int preX = curX;
-        int preY = curY;
-        if (d1[curY][curX] != 0) {
-          preX = hv_[curY][curX] ? parent_x1_[curY][curX]
-                                 : parent_x3_[curY][curX];
-          preY = hv_[curY][curX] ? parent_y1_[curY][curX]
-                                 : parent_y3_[curY][curX];
-        }
-
-        removeMin(src_heap);
-
-        if (curX > regionX1) {  // left
-          relaxAdjacent(
-              curX, curY, -1, 0, preY != curY, curX < regionX2 - 1, netID);
-        }
-        if (curX < regionX2) {  // right
-          relaxAdjacent(
-              curX, curY, 1, 0, preY != curY, curX > regionX1 + 1, netID);
-        }
-        if (curY > regionY1) {  // bottom
-          relaxAdjacent(
-              curX, curY, 0, -1, preX != curX, curY < regionY2 - 1, netID);
-        }
-        if (curY < regionY2) {  // top
-          relaxAdjacent(
-              curX, curY, 0, 1, preX != curX, curY > regionY1 + 1, netID);
-        }
-
-        // update ind1 for next loop
-        ind1 = (src_heap[0] - &d1[0][0]);
-
-      }  // while loop
-
-      for (auto& dest : dest_heap) {
-        pop_heap2[dest - &d2[0][0]] = false;
-      }
-
-      const int16_t crossX = ind1 % x_range_;
-      const int16_t crossY = ind1 / x_range_;
+      const int16_t crossX = maze.cells[cross].x;
+      const int16_t crossY = maze.cells[cross].y;
 
       int cnt = 0;
       int16_t curX = crossX;
       int16_t curY = crossY;
       std::vector<GPoint3D> tmp_grids;
-      while (d1[curY][curX] != 0)  // loop until reach subtree1
-      {
+      while (true) {  // loop until reach subtree1
+        const Maze2DScratch::Cell& cell = maze.cells[maze.index(curX, curY)];
+        if (cell.dist == 0) {
+          break;
+        }
         bool hypered = false;
         if (cnt != 0) {
-          if (curX != tmpX && hyper_h_[curY][curX]) {
+          if (curX != tmpX && (cell.flags & Maze2DScratch::kHyperH)) {
             curX = 2 * curX - tmpX;
             hypered = true;
           }
 
-          if (curY != tmpY && hyper_v_[curY][curX]) {
+          // a hyper move in x changes the cell looked up here
+          if (curY != tmpY
+              && (maze.cells[maze.index(curX, curY)].flags
+                  & Maze2DScratch::kHyperV)) {
             curY = 2 * curY - tmpY;
             hypered = true;
           }
@@ -1517,15 +1452,28 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
         tmpX = curX;
         tmpY = curY;
         if (!hypered) {
-          if (hv_[tmpY][tmpX]) {
-            curY = parent_y1_[tmpY][tmpX];
-          } else {
-            curX = parent_x3_[tmpY][tmpX];
+          switch (cell.flags & Maze2DScratch::kFromMask) {
+            case Maze2DScratch::kFromLeft:
+              curX--;
+              break;
+            case Maze2DScratch::kFromRight:
+              curX++;
+              break;
+            case Maze2DScratch::kFromBottom:
+              curY--;
+              break;
+            default:
+              curY++;
+              break;
           }
         }
         tmp_grids.push_back({curX, curY, -1});
         cnt++;
       }
+      maze.reset();
+      maze.fence(regionX1, regionX2, regionY1, regionY2, maze.unreached);
+      maze.searching = false;
+
       // reverse the grids on the path
       std::vector<GPoint3D> grids(tmp_grids.rbegin(), tmp_grids.rend());
 
@@ -1606,6 +1554,7 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
                              nets_[netID]->getName());
             }
             reInitTree(netID);
+            maze.invalidateCosts();
             nidRPC--;
             break;
           }
@@ -1641,6 +1590,7 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
                        "Net {} has errors during updateRouteType2.",
                        nets_[netID]->getName());
             reInitTree(netID);
+            maze.invalidateCosts();
             nidRPC--;
             break;
           }
@@ -1763,6 +1713,7 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
                        "Net {} has errors during updateRouteType1.",
                        nets_[netID]->getName());
             reInitTree(netID);
+            maze.invalidateCosts();
             nidRPC--;
             break;
           }
@@ -1799,6 +1750,7 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
                        "Net {} has errors during updateRouteType2.",
                        nets_[netID]->getName());
             reInitTree(netID);
+            maze.invalidateCosts();
             nidRPC--;
             break;
           }
@@ -1885,6 +1837,7 @@ void FastRouteCore::mazeRouteMSMDSequential(const int iter,
           graph2d_.updateUsageH(min_x, grids[i].y, net, edgeCost);
         }
       }
+      updateMaze2DCosts(grids, L, cost_params);
     }  // loop edgeID
   }  // loop netID
 
